@@ -32,7 +32,7 @@ README 의 성능 요구사항 세 가지를 같은 절차로 다시 잴 수 있
 
 ### 절차
 
-1. 부하 데이터: 생성기를 초당 약 5,000건으로 맞춘다. 연속 모드는 약 10초마다 `randint(min_batch_size, default_batch_size × max_batch_multiplier)` 건을 넣으므로 평균 5만 건/10초가 되게 설정한다.
+1. 부하 데이터: 생성기를 초당 약 5,000건으로 맞춘다. 연속 모드는 약 10초마다 `randint(min_batch_size, default_batch_size × max_batch_multiplier)` 건을 만들고, 각 체결을 자기 `event_time` 에 맞춰 약 100ms 단위로 나눠 넣는다(한 번에 넣지 않음). 평균 5만 건/10초가 되게 설정한다.
 
    ```bash
    export RTDS__STOCK_GENERATOR__GENERATION__DEFAULT_BATCH_SIZE=10000
@@ -47,7 +47,7 @@ README 의 성능 요구사항 세 가지를 같은 절차로 다시 잴 수 있
      -e SESSION_SECONDS=110 performance/ws_load.js
    ```
 
-   k6 기본 임계값: `ws_server_to_client_ms p(95)<100`, `ws_candle_ok rate>0.9`.
+   k6 임계값은 `ws_server_to_client_ms p(95)<100` 하나다. `ws_candle_ok`(status=ok 비율)는 참고용이다 — 어떤 초에 그 ticker 체결이 없으면 `empty` 가 정상이다.
 
 3. 부하 중 30초 간격으로 서버 구간을 기록한다.
 

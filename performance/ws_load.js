@@ -28,9 +28,10 @@ export const options = {
       gracefulStop: "10s",
     },
   },
+  // 판정 기준은 지연뿐이다. 빈 윈도우(status=empty)는 그 초에 해당 ticker 체결이
+  // 없었다는 정상 상태라 ws_candle_ok 는 참고용으로만 기록한다.
   thresholds: {
     ws_server_to_client_ms: ["p(95)<100"],
-    ws_candle_ok: ["rate>0.9"],
     checks: ["rate>0.99"],
   },
 };
