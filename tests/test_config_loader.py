@@ -55,8 +55,20 @@ def test_env_override_can_add_new_keys(
     monkeypatch.setenv("RTDS__FLINK__JOB__PARALLELISM", "2")
     config_loader.reset_config_cache()
 
-    assert config_loader.get_config("flink", "job", "parallelism") == 2
-    assert config_loader.get_section("flink", "job") == {"parallelism": 2}
+    # 파일에 없는 키는 타입을 알 수 없으므로 문자열로 두고, 읽는 모델이 변환한다
+    assert config_loader.get_config("flink", "job", "parallelism") == "2"
+    assert config_loader.get_section("flink", "job") == {"parallelism": "2"}
+
+
+def test_numeric_secret_stays_string(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RTDS__DATABASE__CREDENTIALS__PASSWORD", "123456")
+    monkeypatch.setenv("RTDS__DATABASE__CREDENTIALS__USER", "true")
+    config_loader.reset_config_cache()
+
+    assert config_loader.get_config("database", "credentials", "password") == "123456"
+    assert config_loader.get_config("database", "credentials", "user") == "true"
 
 
 def test_malformed_override_name_fails_fast(

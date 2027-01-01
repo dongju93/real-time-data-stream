@@ -13,8 +13,11 @@
     `RTDS__<SECTION>__<SUBSECTION>__<KEY>` (대문자, 구분자는 밑줄 두 개)
     예) `RTDS__DATABASE__CREDENTIALS__PASSWORD=secret`
 
-값은 TOML 리터럴로 먼저 해석한다(`5432` → int, `true` → bool,
-`["BUY","SELL"]` → list). TOML 로 해석되지 않으면 문자열 그대로 쓴다.
+값의 타입은 env.toml 에 있는 기존 값을 따른다. 기존 값이 숫자·불리언·배열이면
+TOML 리터럴로 해석하고(`6543` → int, `false` → bool, `["BUY","SELL"]` → list),
+기존 값이 문자열이거나 파일에 없는 키면 문자열 그대로 둔다. 그래서 `123456`
+같은 숫자 비밀번호도 문자열로 유지된다(파일에 없는 키의 숫자 변환은 읽는 쪽
+pydantic 모델이 맡는다).
 """
 
 import os
@@ -51,8 +54,10 @@ def _resolve_config_path() -> Path:
     )
 
 
-def _parse_env_value(raw: str) -> Any:
-    """환경 변수 문자열을 TOML 리터럴로 해석하고, 실패하면 문자열로 둔다."""
+def _parse_env_value(raw: str, current: Any) -> Any:
+    """환경 변수 문자열을 기존 값의 타입에 맞춰 해석한다."""
+    if current is None or isinstance(current, str):
+        return raw
     try:
         return tomllib.loads(f"value = {raw}")["value"]
     except tomllib.TOMLDecodeError:
@@ -78,7 +83,7 @@ def _apply_env_overrides(config: dict[str, Any], environ: dict[str, str]) -> Non
         sub = node.setdefault(subsection, {})
         if not isinstance(sub, dict):
             raise ValueError(f"Config override '{name}' targets a non-table value")
-        sub[key] = _parse_env_value(raw)
+        sub[key] = _parse_env_value(raw, sub.get(key))
 
 
 def _load_config() -> dict[str, Any]:
