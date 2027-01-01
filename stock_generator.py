@@ -14,7 +14,7 @@ from pydantic.alias_generators import to_camel
 from uuid_utils import UUID, uuid4, uuid7
 
 from database.connector import get_connection
-from utils.config_loader import get_config
+from utils.config_loader import get_config, get_section
 from utils.logger import logger_instance
 
 logger = logger_instance()
@@ -136,6 +136,82 @@ class TradeData(BaseModel):
     }
 
 
+def _price_model_settings() -> dict[str, float]:
+    try:
+        return get_section("stock_generator", "price_model")
+    except KeyError:
+        return {}
+
+
+class MarketModel:
+    """연속 생성 모드의 ticker 별 가격·거래량 모델 (이상 거래 탐지 #12 검증용).
+
+    예전에는 체결마다 가격을 [price_min, price_max] 균등분포에서 새로 뽑았다.
+    그러면 같은 ticker 의 연속 체결가가 수십 % 씩 튀어 '정상'과 '이상'을 구분할
+    수 없다. 여기서는 ticker 마다 기준가(anchor)를 두고 로그 가격 편차를
+    평균 회귀 랜덤워크(이산 Ornstein-Uhlenbeck)로 움직인다.
+
+        x[t+1] = x[t] * (1 - mean_reversion) + volatility * N(0, 1)
+        price  = anchor * exp(x)
+
+    정상 상태 표준편차 ≈ volatility / sqrt(2 * mean_reversion)
+    (기본값 0.0005 / sqrt(0.02) ≈ 0.35%) 라 5% 임계값에 걸리지 않는다.
+
+    탐지 규칙을 실제로 확인할 수 있도록 작은 확률로 이상 체결을 섞는다.
+    - price spike: 그 체결 하나만 ±spike_magnitude 만큼 벗어남(기준가는 유지)
+    - volume spike: 그 체결 거래량을 volume_spike_multiplier 배
+    - burst: 배치마다 burst_probability 확률로 한 ticker 에 burst_trades 건 추가
+    """
+
+    def __init__(
+        self,
+        tickers: list[str],
+        rng: np.random.Generator,
+        price_min: float,
+        price_max: float,
+        settings: dict[str, float],
+    ) -> None:
+        self._rng = rng
+        self._anchor = {
+            ticker: float(rng.uniform(price_min, price_max)) for ticker in tickers
+        }
+        self._offset = dict.fromkeys(tickers, 0.0)
+        self.volatility = float(settings.get("volatility", 0.0005))
+        self.mean_reversion = float(settings.get("mean_reversion", 0.01))
+        self.spike_probability = float(settings.get("spike_probability", 0.0005))
+        self.spike_magnitude = float(settings.get("spike_magnitude", 0.08))
+        self.volume_spike_probability = float(
+            settings.get("volume_spike_probability", 0.0005)
+        )
+        self.volume_spike_multiplier = float(
+            settings.get("volume_spike_multiplier", 20.0)
+        )
+        self.burst_probability = float(settings.get("burst_probability", 0.05))
+        self.burst_trades = int(settings.get("burst_trades", 600))
+
+    def next_price(self, ticker: str) -> float:
+        offset = self._offset[ticker] * (1 - self.mean_reversion) + float(
+            self._rng.normal(0.0, self.volatility)
+        )
+        self._offset[ticker] = offset
+        price = self._anchor[ticker] * float(np.exp(offset))
+        if self._rng.random() < self.spike_probability:
+            direction = 1.0 if self._rng.random() < 0.5 else -1.0
+            price *= 1.0 + direction * self.spike_magnitude
+        return round(price, 2)
+
+    def next_volume(self, volume: int) -> int:
+        if self._rng.random() < self.volume_spike_probability:
+            return max(1, int(volume * self.volume_spike_multiplier))
+        return volume
+
+    def burst_ticker(self) -> str | None:
+        if self.burst_trades > 0 and self._rng.random() < self.burst_probability:
+            tickers = list(self._anchor)
+            return tickers[int(self._rng.integers(0, len(tickers)))]
+        return None
+
+
 @dataclass
 class StockDataGenerator:
     """주식 데이터 생성기 - 설정 기반 초기화"""
@@ -144,6 +220,8 @@ class StockDataGenerator:
     trade_types: list[str] = field(default_factory=list)
     market_code: str = ""
     currency_code: str = ""
+    rng: np.random.Generator = field(default_factory=np.random.default_rng)
+    market_model: MarketModel | None = None
 
     def __post_init__(self):
         """설정 파일에서 기본값들을 로드"""
@@ -180,152 +258,121 @@ class StockDataGenerator:
                 "stock_generator", "market", "currency_code"
             )
 
-    def generate_trade_batch(
-        self, trade_transaction_per_second: int
+        if self.market_model is None:
+            self.market_model = MarketModel(
+                self.tickers,
+                self.rng,
+                get_config("stock_generator", "data_ranges", "price_min"),
+                get_config("stock_generator", "data_ranges", "price_max"),
+                _price_model_settings(),
+            )
+
+    def _build_trades(
+        self, time_offsets: np.ndarray, base_timestamp: float
     ) -> list[TradeData]:
-        """트레이드 데이터 배치 생성 (현재시간 +1초부터 +10초까지) - NumPy 벡터화 최적화"""
-        logger.info(
-            f"📊 트레이드 데이터 배치 생성 중... (배치 크기: {trade_transaction_per_second}건)"
-        )
+        """연속 모드 체결 생성 공통부: ticker·거래유형·가격·거래량을 채운다.
 
-        base_time: datetime = datetime.now(tz=UTC)
-        base_timestamp = base_time.timestamp()
-
-        # NumPy를 사용한 벡터화된 랜덤 값 생성
-        rng = np.random.default_rng(42)
-
-        # 설정에서 범위값들 로드
-        time_min = get_config("stock_generator", "data_ranges", "time_offset_min")
-        time_max = get_config("stock_generator", "data_ranges", "time_offset_max")
-        price_min = get_config("stock_generator", "data_ranges", "price_min")
-        price_max = get_config("stock_generator", "data_ranges", "price_max")
+        가격·거래량은 `MarketModel` 이 ticker 별 상태를 이어 가며 만든다.
+        """
+        assert self.market_model is not None
+        size = len(time_offsets)
         volume_min = get_config("stock_generator", "data_ranges", "volume_min")
         volume_max = get_config("stock_generator", "data_ranges", "volume_max")
 
-        # 시간 오프셋: 설정값 기반 랜덤한 값들
-        time_offsets = rng.uniform(
+        volumes = self.rng.integers(volume_min, volume_max + 1, size=size)
+        ticker_indices = self.rng.integers(0, len(self.tickers), size=size)
+        trade_type_indices = self.rng.integers(0, len(self.trade_types), size=size)
+        tickers = [self.tickers[index] for index in ticker_indices]
+
+        # 일정 확률로 한 ticker 에 체결을 몰아 TRADE_BURST 규칙을 검증할 수 있게 한다.
+        burst_ticker = self.market_model.burst_ticker()
+        if burst_ticker is not None:
+            extra = self.market_model.burst_trades
+            tickers.extend([burst_ticker] * extra)
+            volumes = np.concatenate(
+                [volumes, self.rng.integers(volume_min, volume_max + 1, size=extra)]
+            )
+            trade_type_indices = np.concatenate(
+                [
+                    trade_type_indices,
+                    self.rng.integers(0, len(self.trade_types), size=extra),
+                ]
+            )
+            time_offsets = np.concatenate(
+                [time_offsets, self.rng.uniform(0, 1, size=extra)]
+            )
+            logger.info(f"burst injected: {burst_ticker} +{extra} trades")
+
+        trades: list[TradeData] = []
+        for i, ticker in enumerate(tickers):
+            trades.append(
+                TradeData(
+                    event_time=datetime.fromtimestamp(
+                        base_timestamp + float(time_offsets[i]), tz=UTC
+                    ),
+                    event_id=uuid7(),
+                    ticker=ticker,
+                    price=self.market_model.next_price(ticker),
+                    volume=self.market_model.next_volume(int(volumes[i])),
+                    trade_type=self.trade_types[trade_type_indices[i]],
+                    trade_id=uuid4(),
+                    market_code=self.market_code,
+                    currency_code=self.currency_code,
+                )
+            )
+        return trades
+
+    def generate_trade_batch(
+        self, trade_transaction_per_second: int
+    ) -> list[TradeData]:
+        """트레이드 데이터 배치 생성 (현재시간 +1초부터 +10초까지)"""
+        logger.info(
+            f"트레이드 데이터 배치 생성 중... (배치 크기: {trade_transaction_per_second}건)"
+        )
+        base_timestamp = datetime.now(tz=UTC).timestamp()
+        time_min = get_config("stock_generator", "data_ranges", "time_offset_min")
+        time_max = get_config("stock_generator", "data_ranges", "time_offset_max")
+        time_offsets = self.rng.uniform(
             time_min, time_max, size=trade_transaction_per_second
         )
-
-        # 가격: 설정값 기반 랜덤한 값들 (소수점 둘째 자리까지)
-        prices = np.round(
-            rng.uniform(price_min, price_max, size=trade_transaction_per_second), 2
-        )
-
-        # 거래량: 설정값 기반 랜덤한 정수들
-        volumes = rng.integers(
-            volume_min, volume_max + 1, size=trade_transaction_per_second
-        )
-
-        # ticker와 trade_type 인덱스를 랜덤하게 선택
-        ticker_indices = rng.integers(
-            0, len(self.tickers), size=trade_transaction_per_second
-        )
-        trade_type_indices = rng.integers(
-            0, len(self.trade_types), size=trade_transaction_per_second
-        )
-
-        # TradeData 객체들 생성
-        trades: list[TradeData] = []
-        for i in range(trade_transaction_per_second):
-            event_time = datetime.fromtimestamp(
-                base_timestamp + time_offsets[i], tz=UTC
-            )
-
-            trade = TradeData(
-                event_time=event_time,
-                event_id=uuid7(),
-                ticker=self.tickers[ticker_indices[i]],
-                price=float(prices[i]),
-                volume=int(volumes[i]),
-                trade_type=self.trade_types[trade_type_indices[i]],
-                trade_id=uuid4(),
-                market_code=self.market_code,
-                currency_code=self.currency_code,
-            )
-            trades.append(trade)
-
-        logger.info(
-            f"✅ 트레이드 데이터 배치 생성 완료 ({len(trades)}건, 시간범위: +1~+10초 밀리초 정밀도 랜덤분배) - NumPy 벡터화 적용"
-        )
+        trades = self._build_trades(time_offsets, base_timestamp)
+        logger.info(f"트레이드 데이터 배치 생성 완료 ({len(trades)}건)")
         return trades
 
     def generate_distributed_trades(
         self, trade_transaction_per_second: int
     ) -> list[TradeData]:
-        """향후 10초간 각 1초마다 다른 랜덤 크기로 분산 생성 - NumPy 벡터화 최적화"""
-        logger.info(
-            f"📊 10초간 분산 트레이드 데이터 생성 시작 (총 목표: {trade_transaction_per_second}건)"
-        )
-        base_time: datetime = datetime.now(tz=UTC)
-        base_timestamp = base_time.timestamp()
+        """향후 10초간 각 1초마다 다른 랜덤 크기로 분산 생성"""
+        base_timestamp = datetime.now(tz=UTC).timestamp()
 
-        # 총 batch_size를 10초에 걸쳐 랜덤하게 분배
+        # 총 batch_size 를 10초에 걸쳐 랜덤하게 분배
         remaining_size = trade_transaction_per_second
-        second_sizes = []
-
-        # 처음 9초는 랜덤하게 분배
-        for second in range(9):
+        second_sizes: list[int] = []
+        for _ in range(9):
             if remaining_size <= 1:
                 second_sizes.append(0)
             else:
-                # 남은 크기의 10~30% 정도를 랜덤하게 할당
+                # 남은 크기의 0~33% 를 랜덤하게 할당
                 max_for_this_second = max(1, remaining_size // 3)
-                size_for_this_second = random.randint(0, max_for_this_second)
+                size_for_this_second = int(
+                    self.rng.integers(0, max_for_this_second + 1)
+                )
                 second_sizes.append(size_for_this_second)
                 remaining_size -= size_for_this_second
-
         # 마지막 10초째에는 남은 모든 크기 할당
         second_sizes.append(remaining_size)
 
-        logger.info(f"🎲 각 초별 데이터 크기: {second_sizes}")
-
-        # NumPy를 사용한 벡터화된 랜덤 값 생성
-        rng = np.random.default_rng(42)
-        all_trades: list[TradeData] = []
-
-        # 각 초별로 데이터 생성
-        for second, size in enumerate(second_sizes):
-            if size > 0:
-                # 해당 초의 시간 범위 내에서 랜덤 시간들 생성 (벡터화)
-                time_within_second = rng.uniform(0, 0.999, size=size)
-                time_offsets = second + 1 + time_within_second
-
-                # 설정에서 범위값들 로드
-                price_min = get_config("stock_generator", "data_ranges", "price_min")
-                price_max = get_config("stock_generator", "data_ranges", "price_max")
-                volume_min = get_config("stock_generator", "data_ranges", "volume_min")
-                volume_max = get_config("stock_generator", "data_ranges", "volume_max")
-
-                # 가격, 거래량, ticker/trade_type 인덱스를 벡터화로 생성
-                prices = np.round(rng.uniform(price_min, price_max, size=size), 2)
-                volumes = rng.integers(volume_min, volume_max + 1, size=size)
-                ticker_indices = rng.integers(0, len(self.tickers), size=size)
-                trade_type_indices = rng.integers(0, len(self.trade_types), size=size)
-
-                # TradeData 객체들 생성
-                for i in range(size):
-                    event_time = datetime.fromtimestamp(
-                        base_timestamp + time_offsets[i], tz=UTC
-                    )
-
-                    trade = TradeData(
-                        event_time=event_time,
-                        event_id=uuid7(),
-                        ticker=self.tickers[ticker_indices[i]],
-                        price=float(prices[i]),
-                        volume=int(volumes[i]),
-                        trade_type=self.trade_types[trade_type_indices[i]],
-                        trade_id=uuid4(),
-                        market_code=self.market_code,
-                        currency_code=self.currency_code,
-                    )
-                    all_trades.append(trade)
-
+        offsets = [
+            second + 1 + self.rng.uniform(0, 0.999, size=size)
+            for second, size in enumerate(second_sizes)
+            if size > 0
+        ]
+        time_offsets = np.concatenate(offsets) if offsets else np.empty(0)
+        trades = self._build_trades(time_offsets, base_timestamp)
         logger.info(
-            f"✅ 분산 트레이드 데이터 생성 완료 ({len(all_trades)}건) - NumPy 벡터화 적용"
+            f"분산 트레이드 데이터 생성 완료 ({len(trades)}건, 초별 {second_sizes})"
         )
-        return all_trades
+        return trades
 
     def generate_historical_batch(
         self,

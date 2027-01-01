@@ -40,7 +40,7 @@ class KafkaSettings(BaseModel):
     )
     auto_offset_reset: AutoOffsetReset = "latest"
     enable_auto_commit: bool = True
-    stock_trades_topic: str = Field(min_length=1, description="Debezium 체결 CDC 토픽")
+    topic: str = Field(min_length=1, description="구독할 토픽(체결 CDC 또는 이상 거래)")
 
     def to_consumer_config(self) -> dict[str, Any]:
         """confluent-kafka `Consumer` 가 받는 설정 dict 로 변환.
@@ -74,17 +74,30 @@ def fanout_instance_group_id(base_group_id: str) -> str:
     return f"{base_group_id}-{host}-{os.getpid()}"
 
 
+def _load_consumer_settings(consumer_table: str, topic_key: str) -> KafkaSettings:
+    base_group_id = get_config("kafka", consumer_table, "group_id")
+    return KafkaSettings(
+        bootstrap_servers=get_config("kafka", "connection", "bootstrap_servers"),
+        group_id=fanout_instance_group_id(base_group_id),
+        auto_offset_reset=get_config("kafka", consumer_table, "auto_offset_reset"),
+        enable_auto_commit=get_config("kafka", consumer_table, "enable_auto_commit"),
+        topic=get_config("kafka", "topics", topic_key),
+    )
+
+
 def load_kafka_settings() -> KafkaSettings:
-    """`env.toml` 에서 Kafka 설정을 읽어 검증된 `KafkaSettings` 로 반환.
+    """`env.toml` 에서 체결 CDC consumer 설정을 읽어 `KafkaSettings` 로 반환.
 
     `group_id` 는 env 의 base 값에 프로세스 식별자를 붙여 인스턴스 유일로 만든다.
     테스트에서 고정 group 이 필요하면 `KafkaSettings(...)` 를 직접 주입한다.
     """
-    base_group_id = get_config("kafka", "consumer", "group_id")
-    return KafkaSettings(
-        bootstrap_servers=get_config("kafka", "connection", "bootstrap_servers"),
-        group_id=fanout_instance_group_id(base_group_id),
-        auto_offset_reset=get_config("kafka", "consumer", "auto_offset_reset"),
-        enable_auto_commit=get_config("kafka", "consumer", "enable_auto_commit"),
-        stock_trades_topic=get_config("kafka", "topics", "stock_trades"),
-    )
+    return _load_consumer_settings("consumer", "stock_trades")
+
+
+def load_anomaly_kafka_settings() -> KafkaSettings:
+    """Flink 이상 거래 결과 토픽(#12)을 구독하는 consumer 설정.
+
+    체결 consumer 와 같은 이유로 프로세스마다 독립 group 을 쓴다 — 모든 SSE
+    구독자가 같은 프로세스 안의 broadcaster 로 이벤트를 받기 때문이다.
+    """
+    return _load_consumer_settings("anomaly_consumer", "anomalies")

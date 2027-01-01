@@ -12,6 +12,7 @@
   "plugin.name": "pgoutput",
   "topic.prefix": "stock",
   "snapshot.mode": "never",
+  "decimal.handling.mode": "string",
   "slot.drop.on.stop": false,
   "schema.include.list": "public,_timescaledb_internal",
   "transforms": "timescaledb",

@@ -173,7 +173,12 @@ export RTDS__DATABASE__CREDENTIALS__PASSWORD=<your-password>
 cd docker/data-pipeline
 docker compose up -d
 ./debezium/register-connector.sh
+./flink/submit-anomaly-job.sh   # 저장소 Python 환경 필요(기본 `uv run python`)
 ```
+
+`submit-anomaly-job.sh`는 `env.toml`로 Flink SQL을 렌더링하고(`python -m anomaly.flink_job`), 결과 토픽 `stock.anomalies`를 만든 뒤, 같은 이름으로 돌고 있는 job을 취소하고 다시 제출한다. 임계값을 바꾼 뒤 다시 실행하면 반영된다.
+
+기존에 커넥터를 등록해 둔 환경은 `register-connector.sh`를 한 번 더 실행해야 한다. 커넥터에 `decimal.handling.mode=string`이 추가되어 Flink가 가격을 문자열로 읽는다(앱의 CDC 파서는 두 형식을 모두 처리한다).
 
 `register-connector.sh`는 `http://localhost:8083`에 `PUT /connectors/stock-trades-connector/config`로 커넥터를 만들거나(없을 때) 설정을 갱신한다(있을 때). 다시 실행해도 안전하다. Compose에 포함되지 않는다.
 
@@ -210,6 +215,22 @@ docker compose up -d
 - **Kafka 토픽**: 감지된 모든 데이터 변경(INSERT, UPDATE, DELETE) 이벤트는 `stock.public.stock_trades`라는 Kafka 토픽으로 발행(Publish)됩니다. 이 토픽은 실시간 데이터 파이프라인의 중심 허브 역할을 합니다.
 - **느슨한 결합**: 이 아키텍처를 통해 데이터베이스와 실시간 처리 시스템(FastAPI, Flink)이 분리됩니다. 데이터베이스는 데이터 저장에만 집중하고, 실시간 처리가 필요한 모든 애플리케이션은 Kafka 토픽을 구독(Subscribe)하여 독립적으로 확장 및 운영될 수 있습니다.
 
+### 이상 거래 탐지: Flink SQL
+
+- **입력**: `stock.public.stock_trades`(Debezium JSON). `op=c/r` 행의 `after` 만 사용하고, 처리 시각(PROCTIME) 기준으로 판정한다.
+- **규칙**(ticker 별, 임계값은 `env.toml [anomaly.detection]`)
+
+  | 규칙           | 조건                                                                         | deviation           |
+  | -------------- | ---------------------------------------------------------------------------- | ------------------- |
+  | `PRICE_SPIKE`  | 최근 `window_seconds` 평균가 대비 변동률 ≥ `price_deviation_threshold`       | \|가격−평균\| ÷ 평균 |
+  | `VOLUME_SPIKE` | 최근 평균 거래량 대비 배수 ≥ `volume_multiplier_threshold`                   | 거래량 ÷ 평균       |
+  | `TRADE_BURST`  | `burst_window_seconds` tumbling 윈도우 체결 수 ≥ `burst_trade_count_threshold` | 체결 수             |
+
+  표본이 `min_samples` 미만이면 판정하지 않는다. `severity` 는 deviation ÷ threshold 가 3배 이상 `HIGH`, 2배 이상 `MEDIUM`, 그 외 `LOW`.
+- **출력**: `stock.anomalies`, key = ticker, value = JSON(`schema_version=1`). 필드 계약은 `anomaly/model.py` 모듈 설명에 있다.
+- 세 규칙은 `EXECUTE STATEMENT SET` 으로 한 job(`stock-anomaly-detection`)이 된다.
+- 연속 데이터 생성기는 ticker 별 평균 회귀 랜덤워크 가격을 만들고, 낮은 확률로 가격·거래량 급변과 체결 몰림을 섞어 규칙을 검증할 수 있게 한다(`env.toml [stock_generator.price_model]`).
+
 ## API
 
 ### Tick
@@ -222,9 +243,21 @@ docker compose up -d
 ### Anomaly
 
 - `GET http://<HOST>/api/v1/stock/anomaly`
-  - Description: 사용자의 거래 이상 거래 탐지 확인 요청 시 SSE 로 발생 내역을 전달한다
-  - 동작: Flink 이상 거래 결과 스트림을 subscribe 해 이벤트 타입·발생 시각·ticker·탐지 근거를 포함한 SSE 로 변환하며, keep-alive/heartbeat 와 연결 종료 시 consumer 정리·재연결, 이상 없음/지연/실패 예외 정책을 따른다
-  - 구현/진행: 개발 항목 #12~#16 (선행: Flink 배포)
+  - Description: Flink 가 탐지한 이상 거래를 SSE 로 전달한다
+  - Query: `ticker`(반복 가능), `type`(`PRICE_SPIKE`·`VOLUME_SPIKE`·`TRADE_BURST`, 반복 가능), `minSeverity`(`LOW`·`MEDIUM`·`HIGH`), `lastEventId`
+  - Header: `Last-Event-ID` — 재연결 시 그 id 이후 이벤트를 먼저 replay 한다(최근 `anomaly.stream.replay_buffer_size` 건 보관)
+  - 이벤트
+
+    | event       | 언제                                        | data                                                                              |
+    | ----------- | ------------------------------------------- | --------------------------------------------------------------------------------- |
+    | `status`    | 연결 직후(`retry:` 포함), 전송 큐 초과 시    | `connected`(필터·replay 결과·consumer 상태) / `lagged`(버린 건수)                  |
+    | `anomaly`   | 이상 거래 1건, `id:` = `anomaly_id`          | `anomaly_type`, `severity`, `ticker`, `event_time`, `detected_at`, `evidence{…}` |
+    | `heartbeat` | `heartbeat_seconds` 동안 보낼 이벤트가 없을 때 | `time`, `consumer`(`ok`·`stale`·`unavailable`)                                    |
+    | `error`     | consumer 치명 오류, 직후 연결 종료           | `code=consumer_failed`                                                            |
+    | `shutdown`  | 서버 종료(SIGTERM/SIGINT), 직후 연결 종료    | `reason=server_shutdown`                                                          |
+
+  - `evidence`: `observed_value`, `baseline_value`, `threshold`, `deviation`, `window_seconds`, `sample_count`, `description`(탐지 근거 한 줄)
+  - 구현: `anomaly/` (Flink job 렌더링, 결과 스키마, broadcaster, SSE)
 
 ### Trades
 
@@ -254,11 +287,11 @@ docker compose up -d
 
 ### 3. 이상 거래 SSE
 
-- [ ] #12 Flink 출력 토픽 / 결과 스트림 스키마 확정
-- [ ] #13 이상 거래 이벤트 consumer 구현
-- [ ] #14 SSE event / data 포맷 표준화
-- [ ] #15 이상 거래 이벤트 필터링 / 직렬화
-- [ ] #16 heartbeat / reconnect / graceful shutdown 처리
+- [x] #12 Flink 출력 토픽 / 결과 스트림 스키마 확정
+- [x] #13 이상 거래 이벤트 consumer 구현
+- [x] #14 SSE event / data 포맷 표준화
+- [x] #15 이상 거래 이벤트 필터링 / 직렬화
+- [x] #16 heartbeat / reconnect / graceful shutdown 처리
 
 ### 4. 운영 안정성
 
