@@ -7,6 +7,8 @@ from fastapi import (
     APIRouter,
     Depends,
     FastAPI,
+    Header,
+    Query,
     Request,
     status,
 )
@@ -16,11 +18,14 @@ from fastapi.websockets import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from anomaly import AnomalyStreamer
+from anomaly import AnomalyFilter, anomaly_broadcaster, anomaly_event_stream
+from anomaly.model import AnomalyType, Severity
+from anomaly.settings import AnomalyStreamSettings, load_stream_settings
+from anomaly.sse import ConsumerHealth
 from database import get_connection
 from database.connector import db_pool
 from history import StockTradeQuery, StockTradeRepository, StockTradeResponse
-from messaging import stock_trade_consumer
+from messaging import anomaly_consumer, stock_trade_consumer
 from realtime import TickStreamer, ticker_router
 from realtime.model import RealtimeTickUpdate
 from stock_generator import (
@@ -30,6 +35,7 @@ from stock_generator import (
     stock_data_generator,
 )
 from utils import logger_instance, serialize_value
+from utils.shutdown import shutdown_coordinator
 
 logger = logger_instance()
 
@@ -54,26 +60,52 @@ class APIErrorResponse(BaseModel):
     details: list[APIErrorDetail] = Field(default_factory=list)
 
 
+_anomaly_stream_settings: AnomalyStreamSettings = AnomalyStreamSettings()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    global _anomaly_stream_settings
+
     # 애플리케이션 시작 시 데이터베이스 풀 생성
     await db_pool.create()
     logger.info("Database connection pool created successfully")
 
-    # 조립 지점(#3): 공유 consumer 가 파싱한 CDC 이벤트 배치를 연결별 fan-out
-    # 라우터로 흘려보내도록 연결한다. consumer 는 라우터를 직접 임포트하지 않고
-    # 이 콜백 seam 으로만 결합해 순환 임포트를 피한다.
+    # 조립 지점(#3·#13): 공유 consumer 가 파싱한 이벤트 배치를 fan-out 대상으로
+    # 흘려보내도록 연결한다. consumer 는 라우터/broadcaster 를 직접 임포트하지
+    # 않고 이 콜백 seam 으로만 결합해 순환 임포트를 피한다.
     stock_trade_consumer.set_event_handler(ticker_router.route)
+    anomaly_consumer.set_event_handler(anomaly_broadcaster.publish)
 
-    # Kafka 체결 데이터 consumer 시작 (브로커 구독 + 백그라운드 소비 루프)
+    _anomaly_stream_settings = load_stream_settings()
+    anomaly_broadcaster.reopen()
+    anomaly_broadcaster.configure(
+        replay_buffer_size=_anomaly_stream_settings.replay_buffer_size,
+        queue_maxsize=_anomaly_stream_settings.subscriber_queue_size,
+    )
+
+    # SIGTERM/SIGINT 를 uvicorn 보다 먼저 받아 SSE 연결을 스스로 끝내게 한다(#16).
+    shutdown_coordinator.add_callback(anomaly_broadcaster.close)
+    shutdown_coordinator.install()
+
+    # Kafka consumer 시작 (브로커 구독 + 백그라운드 소비 루프)
     await stock_trade_consumer.create()
     logger.info("Kafka stock-trade consumer started successfully")
+    await anomaly_consumer.create()
+    logger.info("Kafka anomaly consumer started successfully")
 
     yield
+
+    # 남아 있는 장기 연결에 종료를 알린다(신호 없이 lifespan 만 끝나는 경우 포함).
+    shutdown_coordinator.trigger()
+    shutdown_coordinator.uninstall()
 
     # 장수명 태스크를 먼저 중지한 뒤 해당 태스크가 사용하는 리소스를 정리한다
     await stock_data_generator.stop()
     logger.info("Stock data generator stopped successfully")
+
+    await anomaly_consumer.close()
+    logger.info("Kafka anomaly consumer stopped successfully")
 
     await stock_trade_consumer.close()
     logger.info("Kafka stock-trade consumer stopped successfully")
@@ -285,12 +317,97 @@ async def stream_realtime_stock_data(websocket: WebSocket) -> None:
         tick_streamer.close()
 
 
-@stock_streamer_v1.get("/stock/anomaly")
-async def stream_anomaly_stock_transaction() -> StreamingResponse:
-    anomaly_streamer = AnomalyStreamer(5.0)
+def _anomaly_consumer_health() -> ConsumerHealth:
+    if anomaly_consumer.fatal:
+        return "failed"
+    if not anomaly_consumer.running:
+        return "unavailable"
+    if anomaly_consumer.is_stale(_anomaly_stream_settings.stale_after_seconds):
+        return "stale"
+    return "ok"
+
+
+def _validate_tickers(tickers: list[str] | None) -> frozenset[str] | None:
+    if not tickers:
+        return None
+    normalized: set[str] = set()
+    for ticker in tickers:
+        value = ticker.strip().upper()
+        if not (1 <= len(value) <= 10 and value.isascii() and value.isalpha()):
+            raise RequestValidationError(
+                [
+                    {
+                        "loc": ("query", "ticker"),
+                        "msg": "Ticker must be 1-10 English letters",
+                        "type": "value_error",
+                        "input": ticker,
+                    }
+                ]
+            )
+        normalized.add(value)
+    return frozenset(normalized)
+
+
+@stock_streamer_v1.get(
+    "/stock/anomaly",
+    response_class=StreamingResponse,
+    responses={
+        status.HTTP_200_OK: {
+            "content": {"text/event-stream": {}},
+            "description": "SSE stream of anomaly, heartbeat, status, error and "
+            "shutdown events",
+        },
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {
+            "model": APIErrorResponse,
+            "description": "Invalid filter parameters",
+        },
+    },
+)
+async def stream_anomaly_stock_transaction(
+    ticker: Annotated[
+        list[str] | None,
+        Query(description="Only these tickers (repeatable)", max_length=50),
+    ] = None,
+    anomaly_type: Annotated[
+        list[AnomalyType] | None,
+        Query(alias="type", description="Only these anomaly types (repeatable)"),
+    ] = None,
+    min_severity: Annotated[
+        Severity,
+        Query(alias="minSeverity", description="Minimum severity to deliver"),
+    ] = "LOW",
+    last_event_id_query: Annotated[
+        str | None,
+        Query(
+            alias="lastEventId",
+            max_length=64,
+            description="Resume after this anomaly id (for clients that cannot "
+            "set the Last-Event-ID header)",
+        ),
+    ] = None,
+    last_event_id: Annotated[
+        str | None, Header(alias="Last-Event-ID", max_length=64)
+    ] = None,
+) -> StreamingResponse:
+    """Flink 이상 거래 결과를 SSE 로 전달한다(#13~#16)."""
+    event_filter = AnomalyFilter(
+        tickers=_validate_tickers(ticker),
+        anomaly_types=frozenset(anomaly_type) if anomaly_type else None,
+        min_severity=min_severity,
+    )
+    logger.info(
+        "Anomaly SSE stream opened",
+        extra={"event": "sse.opened", "filters": event_filter.describe()},
+    )
 
     return StreamingResponse(
-        anomaly_streamer.generate_sse_stream(),
+        anomaly_event_stream(
+            anomaly_broadcaster,
+            event_filter,
+            _anomaly_stream_settings,
+            _anomaly_consumer_health,
+            last_event_id=last_event_id or last_event_id_query,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

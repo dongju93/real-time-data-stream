@@ -122,7 +122,7 @@ services:
       - stock_trade_network
 
   jobmanager:
-    image: apache/flink:scala_2.12-java21
+    image: apache/flink:2.0.0-scala_2.12-java21
     platform: linux/amd64
     container_name: flink-jobmanager
     ports:
@@ -142,7 +142,7 @@ services:
       - stock_trade_network
 
   taskmanager:
-    image: apache/flink:scala_2.12-java21
+    image: apache/flink:2.0.0-scala_2.12-java21
     platform: linux/amd64
     container_name: flink-taskmanager
     command: taskmanager
