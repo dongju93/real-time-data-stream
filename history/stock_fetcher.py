@@ -5,6 +5,7 @@ PostgreSQL 의 지난 기간 주식 데이터를 조회
 import base64
 import binascii
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Self
@@ -21,8 +22,10 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
+from asyncpg import Connection
+
 from database import get_connection
-from utils import logger_instance
+from utils import get_config_or, logger_instance
 
 from .validation_mixins import UppercaseAlphabetValidationMixin
 
@@ -37,6 +40,64 @@ GRANULARITY_INTERVALS: dict[Granularity, str] = {
     "hour": "1 hour",
     "day": "1 day",
 }
+AggregateSource = Literal["raw", "continuous_aggregate"]
+
+# 01-ddl.sql 의 1분 continuous aggregate. 시가/종가를 정확히 다시 묶으려면
+# 버킷별 첫/마지막 체결 시각 컬럼이 필요하다(예전 정의에는 없다).
+CONTINUOUS_AGGREGATE_VIEW = "stock_trades_1min"
+_CAGG_REQUIRED_COLUMNS = ("first_trade_at", "last_trade_at")
+_CAGG_RECHECK_SECONDS = 60.0
+
+
+def _floor_minute(value: datetime) -> datetime:
+    return value.replace(second=0, microsecond=0)
+
+
+def _ceil_minute(value: datetime) -> datetime:
+    floored = _floor_minute(value)
+    return floored if floored == value else floored + timedelta(minutes=1)
+
+
+class _ContinuousAggregateProbe:
+    """`stock_trades_1min` 이 필요한 컬럼을 갖췄는지 한 번 확인해 캐시한다.
+
+    없으면(예전 DDL 로 만든 DB) 원본 집계로 동작하고 60초 뒤 다시 확인한다.
+    마이그레이션: docker/data-pipeline/postgres/migrations/001_stock_trades_1min_v2.sql
+    """
+
+    def __init__(self) -> None:
+        self._available: bool | None = None
+        self._checked_at = 0.0
+
+    async def available(self, conn: Connection) -> bool:
+        now = time.monotonic()
+        if self._available is True:
+            return True
+        if self._available is False and now - self._checked_at < _CAGG_RECHECK_SECONDS:
+            return False
+        found = await conn.fetchval(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name = $1 AND column_name = ANY($2::text[])",
+            CONTINUOUS_AGGREGATE_VIEW,
+            list(_CAGG_REQUIRED_COLUMNS),
+        )
+        available = found == len(_CAGG_REQUIRED_COLUMNS)
+        if not available and self._available is None:
+            logger.warning(
+                f"{CONTINUOUS_AGGREGATE_VIEW} lacks {_CAGG_REQUIRED_COLUMNS}; "
+                "aggregated history queries scan stock_trades",
+                extra={"event": "history.cagg_unavailable"},
+            )
+        self._available = available
+        self._checked_at = now
+        return available
+
+    def reset(self) -> None:
+        self._available = None
+        self._checked_at = 0.0
+
+
+_cagg_probe = _ContinuousAggregateProbe()
 
 
 class StockTradeCursor(BaseModel):
@@ -316,6 +377,8 @@ class StockTradeResponseMetadata(BaseModel):
     count: Annotated[int, Field(ge=0)]
     filters: StockTradeFilters
     granularity: Granularity | None
+    # 집계 조회가 읽은 곳: 원본 테이블 또는 continuous aggregate(분 버킷)
+    aggregate_source: AggregateSource | None = None
     time_range: StockTradeTimeRange | None
     cursor: StockTradeCursorMetadata
 
@@ -400,39 +463,24 @@ class StockTradeRepository:
         )
 
     @classmethod
-    async def fetch_trades(cls, query: StockTradeQuery) -> StockTradeResponse:
-        """Fetch stock trades from the database with optional filters and SQL injection protection.
+    def _aggregate_sql(
+        cls,
+        query: StockTradeQuery,
+        time_range: StockTradeTimeRange | None,
+        source: AggregateSource,
+    ) -> tuple[str, list[Any]]:
+        """분/시간/일 OHLCV 집계 SQL(커서·정렬·LIMIT 제외)과 파라미터."""
+        assert query.granularity is not None
+        interval = GRANULARITY_INTERVALS[query.granularity]
 
-        Args:
-            query: StockTradeQuery containing filter parameters
-
-        Returns:
-            StockTradeResponse: Filtered stock trades with metadata
-        """
-        cursor = _decode_cursor(query.cursor) if query.cursor is not None else None
-        time_range = cls._resolve_time_range(query, cursor)
-        conditions, params = cls._build_query_conditions(query, time_range)
-        page_size = query.limit + 1
-
-        if query.granularity is not None:
-            interval = GRANULARITY_INTERVALS[query.granularity]
-            bucket_expression = f"time_bucket('{interval}', event_time)"
+        if source == "raw":
+            conditions, params = cls._build_query_conditions(query, time_range)
             where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-            cursor_clause = ""
-            if cursor is not None:
-                cursor_param_index = len(params) + 1
-                cursor_clause = (
-                    "WHERE (event_time, ticker) "
-                    f"< (${cursor_param_index}, ${cursor_param_index + 1})"
-                )
-                params.extend([cursor.event_time, cursor.tie_breaker])
-
-            params.append(page_size)
-            sql_query = f"""
-                SELECT *
-                FROM (
+            bucket = f"time_bucket('{interval}', event_time)"
+            return (
+                f"""
                     SELECT
-                        {bucket_expression} AS event_time,
+                        {bucket} AS event_time,
                         ticker,
                         first(price, event_time) AS open,
                         max(price) AS high,
@@ -442,85 +490,213 @@ class StockTradeRepository:
                         count(*) AS trade_count
                     FROM stock_trades
                     {where_clause}
-                    GROUP BY {bucket_expression}, ticker
-                ) AS aggregated_trades
-                {cursor_clause}
-                ORDER BY event_time DESC, ticker DESC
-                LIMIT ${len(params)}
-            """
-            tie_breaker_column = "ticker"
-        else:
-            if cursor is not None:
-                cursor_param_index = len(params) + 1
-                conditions.append(
-                    "(event_time, event_id) "
-                    f"< (${cursor_param_index}, ${cursor_param_index + 1})"
-                )
-                params.extend([cursor.event_time, UUID(cursor.tie_breaker)])
-
-            where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-            params.append(page_size)
-            sql_query = (
-                "SELECT * FROM stock_trades"
-                + where_clause
-                + " ORDER BY event_time DESC, event_id DESC"
-                + f" LIMIT ${len(params)}"
+                    GROUP BY {bucket}, ticker
+                """,
+                params,
             )
-            tie_breaker_column = "event_id"
+
+        # continuous aggregate 경로: 완전히 포함되는 분 버킷은 stock_trades_1min 에서,
+        # 범위 양 끝의 잘린 분은 원본에서 분 단위로 집계해 합친 뒤 요청 단위로 다시
+        # 묶는다. 시가/종가는 분 버킷의 첫/마지막 체결 시각으로 고르므로 market_code
+        # 가 여러 개여도 원본 집계와 같은 값이 나온다.
+        params: list[Any] = []
+
+        def bind(value: Any) -> str:
+            params.append(value)
+            return f"${len(params)}"
+
+        filters = ""
+        if query.ticker is not None:
+            filters += f" AND ticker = {bind(query.ticker)}"
+        if query.market_code is not None:
+            filters += f" AND market_code = {bind(query.market_code)}"
+
+        if time_range is None:
+            minute_rows = f"""
+                SELECT bucket, ticker, open_price, high_price, low_price, close_price,
+                       total_volume, trade_count, first_trade_at, last_trade_at
+                FROM {CONTINUOUS_AGGREGATE_VIEW}
+                WHERE TRUE{filters}
+            """
+        else:
+            start, end = time_range.start_time, time_range.end_time
+            inner_start, inner_end = _ceil_minute(start), _floor_minute(end)
+            minute_rows = f"""
+                SELECT bucket, ticker, open_price, high_price, low_price, close_price,
+                       total_volume, trade_count, first_trade_at, last_trade_at
+                FROM {CONTINUOUS_AGGREGATE_VIEW}
+                WHERE bucket >= {bind(inner_start)} AND bucket < {bind(inner_end)}{filters}
+                UNION ALL
+                SELECT time_bucket('1 minute', event_time), ticker,
+                       first(price, event_time), max(price), min(price),
+                       last(price, event_time), sum(volume), count(*),
+                       min(event_time), max(event_time)
+                FROM stock_trades
+                WHERE ((event_time >= {bind(start)} AND event_time < {bind(inner_start)})
+                    OR (event_time >= {bind(inner_end)} AND event_time <= {bind(end)})){filters}
+                GROUP BY 1, ticker, market_code
+            """
+
+        return (
+            f"""
+                SELECT
+                    time_bucket('{interval}', bucket) AS event_time,
+                    ticker,
+                    first(open_price, first_trade_at) AS open,
+                    max(high_price) AS high,
+                    min(low_price) AS low,
+                    last(close_price, last_trade_at) AS close,
+                    sum(total_volume)::bigint AS volume,
+                    sum(trade_count)::bigint AS trade_count
+                FROM ({minute_rows}) AS minute_rows
+                GROUP BY 1, ticker
+            """,
+            params,
+        )
+
+    @classmethod
+    async def _choose_aggregate_source(
+        cls,
+        conn: Connection,
+        query: StockTradeQuery,
+        time_range: StockTradeTimeRange | None,
+    ) -> AggregateSource:
+        """continuous aggregate 를 쓸 수 있으면 그쪽을, 아니면 원본 집계를 고른다."""
+        if get_config_or("history", "aggregation", "source", "auto") == "raw":
+            return "raw"
+        # 분 버킷에는 거래 유형 차원이 없다.
+        if query.trade_type is not None:
+            return "raw"
+        # 한 분 안의 짧은 범위는 원본이 더 단순하고 정확하다.
+        if time_range is not None and (
+            _ceil_minute(time_range.start_time) >= _floor_minute(time_range.end_time)
+        ):
+            return "raw"
+        if not await _cagg_probe.available(conn):
+            return "raw"
+        return "continuous_aggregate"
+
+    @classmethod
+    async def fetch_trades(cls, query: StockTradeQuery) -> StockTradeResponse:
+        """Fetch stock trades from the database with optional filters.
+
+        집계 조회(`granularity`)는 가능하면 continuous aggregate(`stock_trades_1min`)
+        를 읽는다(성능 요구사항 #3 — 30일 분 집계 원본 계산 약 7초 → 수십 ms).
+        응답 `metadata.aggregate_source` 로 어느 경로를 썼는지 알린다.
+        """
+        cursor = _decode_cursor(query.cursor) if query.cursor is not None else None
+        time_range = cls._resolve_time_range(query, cursor)
+        page_size = query.limit + 1
 
         async with get_connection() as conn:
-            result = await conn.fetch(sql_query, *params)
-            has_more = len(result) > query.limit
-            page_result = result[: query.limit]
-            next_cursor = None
-            if has_more and page_result:
-                last_record = page_result[-1]
-                next_cursor = _encode_cursor(
-                    event_time=last_record["event_time"],
-                    tie_breaker=str(last_record[tie_breaker_column]),
-                    granularity=query.granularity,
-                    start_time=(
-                        time_range.start_time
-                        if query.duration is not None and time_range is not None
-                        else None
-                    ),
-                    end_time=(
-                        time_range.end_time
-                        if query.duration is not None and time_range is not None
-                        else None
-                    ),
+            aggregate_source: AggregateSource | None = None
+            if query.granularity is not None:
+                aggregate_source = await cls._choose_aggregate_source(
+                    conn, query, time_range
                 )
+                inner_sql, params = cls._aggregate_sql(
+                    query, time_range, aggregate_source
+                )
+                cursor_clause = ""
+                if cursor is not None:
+                    cursor_param_index = len(params) + 1
+                    cursor_clause = (
+                        "WHERE (event_time, ticker) "
+                        f"< (${cursor_param_index}, ${cursor_param_index + 1})"
+                    )
+                    params.extend([cursor.event_time, cursor.tie_breaker])
 
-            logger.info(f"Fetched {len(page_result)} stock trades with filters")
-
-            data: list[StockTrade] | list[StockTradeAggregate]
-            if query.granularity is None:
-                data = [
-                    StockTrade.model_validate(dict(record)) for record in page_result
-                ]
+                params.append(page_size)
+                sql_query = f"""
+                    SELECT *
+                    FROM ({inner_sql}) AS aggregated_trades
+                    {cursor_clause}
+                    ORDER BY event_time DESC, ticker DESC
+                    LIMIT ${len(params)}
+                """
+                tie_breaker_column = "ticker"
             else:
-                data = [
-                    StockTradeAggregate.model_validate(dict(record))
-                    for record in page_result
-                ]
+                conditions, params = cls._build_query_conditions(query, time_range)
+                if cursor is not None:
+                    cursor_param_index = len(params) + 1
+                    conditions.append(
+                        "(event_time, event_id) "
+                        f"< (${cursor_param_index}, ${cursor_param_index + 1})"
+                    )
+                    params.extend([cursor.event_time, UUID(cursor.tie_breaker)])
 
-            return StockTradeResponse(
-                data=data,
-                metadata=StockTradeResponseMetadata(
-                    count=len(data),
-                    filters=StockTradeFilters(
-                        duration=query.duration,
-                        ticker=query.ticker,
-                        trade_type=query.trade_type,
-                        market_code=query.market_code,
-                    ),
-                    granularity=query.granularity,
-                    time_range=time_range,
-                    cursor=StockTradeCursorMetadata(
-                        current=query.cursor,
-                        next=next_cursor,
-                        limit=query.limit,
-                        has_more=has_more,
-                    ),
+                where_clause = (
+                    " WHERE " + " AND ".join(conditions) if conditions else ""
+                )
+                params.append(page_size)
+                sql_query = (
+                    "SELECT * FROM stock_trades"
+                    + where_clause
+                    + " ORDER BY event_time DESC, event_id DESC"
+                    + f" LIMIT ${len(params)}"
+                )
+                tie_breaker_column = "event_id"
+
+            result = await conn.fetch(sql_query, *params)
+
+        has_more = len(result) > query.limit
+        page_result = result[: query.limit]
+        next_cursor = None
+        if has_more and page_result:
+            last_record = page_result[-1]
+            next_cursor = _encode_cursor(
+                event_time=last_record["event_time"],
+                tie_breaker=str(last_record[tie_breaker_column]),
+                granularity=query.granularity,
+                start_time=(
+                    time_range.start_time
+                    if query.duration is not None and time_range is not None
+                    else None
+                ),
+                end_time=(
+                    time_range.end_time
+                    if query.duration is not None and time_range is not None
+                    else None
                 ),
             )
+
+        logger.info(
+            f"Fetched {len(page_result)} stock trades",
+            extra={
+                "event": "history.fetched",
+                "rows": len(page_result),
+                "granularity": query.granularity,
+                "aggregate_source": aggregate_source,
+            },
+        )
+
+        data: list[StockTrade] | list[StockTradeAggregate]
+        if query.granularity is None:
+            data = [StockTrade.model_validate(dict(record)) for record in page_result]
+        else:
+            data = [
+                StockTradeAggregate.model_validate(dict(record))
+                for record in page_result
+            ]
+
+        return StockTradeResponse(
+            data=data,
+            metadata=StockTradeResponseMetadata(
+                count=len(data),
+                filters=StockTradeFilters(
+                    duration=query.duration,
+                    ticker=query.ticker,
+                    trade_type=query.trade_type,
+                    market_code=query.market_code,
+                ),
+                granularity=query.granularity,
+                aggregate_source=aggregate_source,
+                time_range=time_range,
+                cursor=StockTradeCursorMetadata(
+                    current=query.cursor,
+                    next=next_cursor,
+                    limit=query.limit,
+                    has_more=has_more,
+                ),
+            ),
+        )

@@ -62,10 +62,13 @@ SELECT
    add_retention_policy ('stock_trades', INTERVAL '2 years');
 
 -- 6. 연속 집계
--- 1분 단위 OHLCV 데이터 연속 집계
+-- 1분 단위 OHLCV 데이터 연속 집계.
+-- first_trade_at/last_trade_at 은 분 버킷을 시간·일 단위로 다시 묶을 때 시가/종가를
+-- 정확히 고르기 위한 컬럼이다(history/stock_fetcher.py 의 continuous aggregate 경로).
+-- materialized_only = false: 아직 materialize 되지 않은 최근 구간은 원본에서 실시간 합산.
 CREATE MATERIALIZED VIEW stock_trades_1min
 WITH
-   (timescaledb.continuous) AS
+   (timescaledb.continuous, timescaledb.materialized_only = false) AS
 SELECT
    time_bucket ('1 minute', event_time) AS bucket,
    ticker,
@@ -75,7 +78,9 @@ SELECT
    MIN(price) AS low_price,
    LAST (price, event_time) AS close_price,
    SUM(volume) AS total_volume,
-   COUNT(*) AS trade_count
+   COUNT(*) AS trade_count,
+   MIN(event_time) AS first_trade_at,
+   MAX(event_time) AS last_trade_at
 FROM
    stock_trades
 GROUP BY

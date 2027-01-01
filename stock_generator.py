@@ -649,6 +649,7 @@ class StockDataGeneratorService:
                 self._inserted_records = generated_records
                 batch_number += 1
 
+            await self._refresh_continuous_aggregate(range_start, range_end)
             self._state = "completed"
         except asyncio.CancelledError:
             self._state = "stopped"
@@ -660,6 +661,35 @@ class StockDataGeneratorService:
             logger.exception("Historical stock data seed failed", exc_info=exc)
         finally:
             self._finished_at = datetime.now(tz=UTC)
+
+    async def _refresh_continuous_aggregate(
+        self, range_start: datetime, range_end: datetime
+    ) -> None:
+        """과거 구간에 넣은 시드를 1분 continuous aggregate 에 반영한다.
+
+        자동 정책은 최근 1시간만 다시 계산하므로, 과거로 흩뿌린 시드는 직접
+        refresh 해야 집계 조회(continuous aggregate 경로)에 보인다. 실패해도
+        시드 자체는 성공이다 — 집계 조회는 뷰가 없으면 원본 경로로 동작한다.
+        """
+        start = range_start.replace(second=0, microsecond=0)
+        end = range_end.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        try:
+            async with get_connection() as conn:
+                # CALL 은 트랜잭션 블록 밖에서 실행해야 한다(asyncpg 기본 autocommit).
+                await conn.execute(
+                    "CALL refresh_continuous_aggregate('stock_trades_1min', $1, $2)",
+                    start,
+                    end,
+                )
+            logger.info(
+                "Continuous aggregate refreshed for historical seed",
+                extra={"event": "generator.cagg_refreshed"},
+            )
+        except Exception as exc:
+            logger.warning(
+                f"Continuous aggregate refresh skipped: {exc}",
+                extra={"event": "generator.cagg_refresh_failed"},
+            )
 
     async def _run(self) -> None:
         """설정에 따라 주식 데이터를 생성하고 삽입한다."""

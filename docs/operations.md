@@ -29,6 +29,7 @@ export RTDS__LOGGING__OUTPUT__FORMAT=text
 | `anomaly.detection`        | 이상 탐지 임계값                                       | `anomaly/flink_job.py`         |
 | `anomaly.stream`           | SSE heartbeat·retry·replay·큐 크기                     | `anomaly/sse.py`               |
 | `realtime.websocket`       | WS 구독 대기·전송 timeout·큐 크기                      | `api/routes/realtime.py`       |
+| `history.aggregation`      | 집계 조회 경로(`auto`: continuous aggregate, `raw`)     | `history/stock_fetcher.py`     |
 | `stock_generator.*`        | 모의 데이터 생성기·가격 모델                           | `stock_generator.py`           |
 
 Docker 스택의 자격증명은 `docker/data-pipeline/.env.compose.local` 한 곳에 둔다(README 참고).
@@ -64,6 +65,9 @@ Docker 스택의 자격증명은 `docker/data-pipeline/.env.compose.local` 한 �
 | `ws.error`                     | ERROR   | 예상하지 못한 WS 오류(1011)                                               |
 | `sse.opened` / `sse.closed`    | INFO    | SSE 수명. `filters`, `dropped`                                            |
 | `generator.requested`          | INFO    | 생성 요청(`mode`, `started`)                                              |
+| `generator.cagg_refresh_failed`| WARNING | 시드 후 continuous aggregate refresh 실패(집계 조회는 원본 경로로 동작)   |
+| `history.fetched`              | INFO    | 조회 1건: `rows`, `granularity`, `aggregate_source`                       |
+| `history.cagg_unavailable`     | WARNING | `stock_trades_1min` 이 예전 정의 → 마이그레이션 필요, 원본 경로로 동작   |
 | `app.stopped`                  | INFO    | 종료 시 리소스 정리 완료                                                  |
 
 ### 헬스 체크

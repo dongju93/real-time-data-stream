@@ -49,6 +49,8 @@ flowchart TD
 | 2   | **거래 데이터 삽입 (Bulk Insert)** | 8 CPU / 16GB RAM / SSD        | 배치당 10,000건 거래 데이터                 | 처리시간 < 500ms (asyncpg COPY 메서드 사용)         |
 | 3   | **히스토리 조회 (REST API)**       | 4 CPU / 8GB RAM / TimescaleDB | 30일치 데이터 조회 (약 1,296,000건)         | 응답시간 < 2초 (TimescaleDB 파티셔닝 활용)          |
 
+점검 절차(지연 구간 분해, 부하 스크립트, 판정 기준)는 [docs/performance-scenarios.md](docs/performance-scenarios.md)에 있다.
+
 ### #11 대량 데이터 조회 성능 측정
 
 측정 일시: 2026-07-10 (KST)
@@ -85,6 +87,8 @@ flowchart TD
 | 분 집계 조회            | 위 30일 범위, `granularity=minute`, `limit=1000`                |
 
 현재 REST API의 pagination 상한에 따라 30일 범위의 첫 1,000건 응답을 측정했다. 분 집계 API는 `stock_trades`를 직접 집계하며 continuous aggregate 조회는 SQL로 별도 측정했다.
+
+> 이 측정 이후 분/시간/일 집계 API 는 continuous aggregate(`stock_trades_1min`)를 읽도록 바뀌었다. 변경 후 수치는 아직 측정하지 않았다([점검 시나리오](docs/performance-scenarios.md#시나리오-3--히스토리-조회-rest)).
 
 #### 테스트 내용
 
@@ -268,6 +272,7 @@ docker compose up -d
   - Description: 지난 거래내역에 대한 조회 요청 시 RestAPI 로 제공한다
   - 동작: duration·ticker·tradeType·marketCode 조합과 시작/종료 시각 기간 조회, 분/시간/일 집계, pagination/cursor 를 지원하고, count·filters·aggregate metadata 를 포함한 표준 응답과 파라미터·빈 결과·범위 초과 검증 정책을 따른다
   - 구현/진행: 개발 항목 #7~#11
+  - 집계(`granularity`)는 가능하면 continuous aggregate `stock_trades_1min` 을 읽고, 응답 `metadata.aggregate_source`(`continuous_aggregate`·`raw`)로 경로를 알린다. 기존 DB 는 `docker/data-pipeline/postgres/migrations/001_stock_trades_1min_v2.sql` 을 적용해야 이 경로를 쓴다.
 
 ### Health
 
@@ -329,4 +334,4 @@ CI(`.github/workflows/ci.yml`)는 PR 마다 단위 테스트와, compose 스택(
 - [x] #18 구조화된 로그와 장애 추적 포인트 추가
 - [x] #19 연결 종료 / 재시도 / backpressure 정책 정리
 - [x] #20 통합 / 회귀 테스트 추가
-- [ ] #21 성능 요구사항 점검 시나리오 문서화
+- [x] #21 성능 요구사항 점검 시나리오 문서화

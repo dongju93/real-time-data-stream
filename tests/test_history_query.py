@@ -94,10 +94,22 @@ def test_condition_parameters_are_numbered_in_order() -> None:
     assert params[2:] == ["AAPL", "SELL", "NASDAQ"]
 
 
+@pytest.fixture(autouse=True)
+def reset_cagg_probe() -> Any:
+    stock_fetcher._cagg_probe.reset()
+    yield
+    stock_fetcher._cagg_probe.reset()
+
+
 class FakeConnection:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], cagg_columns: int = 0) -> None:
         self.rows = rows
+        self.cagg_columns = cagg_columns
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetchval(self, sql: str, *params: Any) -> int:
+        assert "information_schema.columns" in sql
+        return self.cagg_columns
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.calls.append((sql, params))
@@ -180,5 +192,109 @@ def test_aggregate_page_uses_time_bucket(monkeypatch: pytest.MonkeyPatch) -> Non
 
     sql, _ = conn.calls[0]
     assert "time_bucket('1 hour', event_time)" in sql
+    assert "stock_trades_1min" not in sql
     assert response.metadata.granularity == "hour"
+    assert response.metadata.aggregate_source == "raw"
     assert response.data[0].trade_count == 3
+
+
+def _aggregate_row() -> dict[str, Any]:
+    return {
+        "event_time": NOW,
+        "ticker": "AAPL",
+        "open": Decimal("1"),
+        "high": Decimal("3"),
+        "low": Decimal("1"),
+        "close": Decimal("2"),
+        "volume": 6,
+        "trade_count": 3,
+    }
+
+
+def test_aggregate_uses_continuous_aggregate_with_raw_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = FakeConnection([_aggregate_row()], cagg_columns=2)
+    _patch_connection(monkeypatch, conn)
+    start = datetime(2026, 7, 1, 10, 0, 30, tzinfo=UTC)
+    end = datetime(2026, 7, 1, 12, 15, 10, tzinfo=UTC)
+
+    response = asyncio.run(
+        StockTradeRepository.fetch_trades(
+            query(granularity="hour", ticker="AAPL", startTime=start, endTime=end)
+        )
+    )
+
+    sql, params = conn.calls[0]
+    assert "FROM stock_trades_1min" in sql
+    assert "UNION ALL" in sql
+    assert "first(open_price, first_trade_at)" in sql
+    assert "time_bucket('1 hour', bucket)" in sql
+    # 온전한 분 [10:01, 12:15) 은 분 버킷, 잘린 가장자리는 원본에서 계산
+    assert params[:6] == [
+        "AAPL",
+        datetime(2026, 7, 1, 10, 1, tzinfo=UTC),
+        datetime(2026, 7, 1, 12, 15, tzinfo=UTC),
+        start,
+        datetime(2026, 7, 1, 10, 1, tzinfo=UTC),
+        datetime(2026, 7, 1, 12, 15, tzinfo=UTC),
+    ]
+    # ticker 파라미터($1)를 두 하위 쿼리가 같이 쓴다
+    assert sql.count("ticker = $1") == 2
+    assert response.metadata.aggregate_source == "continuous_aggregate"
+
+
+def test_trade_type_filter_forces_raw_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConnection([_aggregate_row()], cagg_columns=2)
+    _patch_connection(monkeypatch, conn)
+
+    response = asyncio.run(
+        StockTradeRepository.fetch_trades(query(granularity="minute", tradeType="BUY"))
+    )
+
+    assert "stock_trades_1min" not in conn.calls[0][0]
+    assert response.metadata.aggregate_source == "raw"
+
+
+def test_sub_minute_range_uses_raw(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConnection([_aggregate_row()], cagg_columns=2)
+    _patch_connection(monkeypatch, conn)
+    start = datetime(2026, 7, 1, 10, 0, 5, tzinfo=UTC)
+
+    asyncio.run(
+        StockTradeRepository.fetch_trades(
+            query(
+                granularity="minute",
+                startTime=start,
+                endTime=start + timedelta(seconds=30),
+            )
+        )
+    )
+    assert "stock_trades_1min" not in conn.calls[0][0]
+
+
+def test_unbounded_aggregate_reads_view_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = FakeConnection([_aggregate_row()], cagg_columns=2)
+    _patch_connection(monkeypatch, conn)
+
+    asyncio.run(StockTradeRepository.fetch_trades(query(granularity="day")))
+
+    sql, params = conn.calls[0]
+    assert "FROM stock_trades_1min" in sql
+    assert "UNION ALL" not in sql
+    assert params == [1001]
+
+
+def test_raw_setting_disables_continuous_aggregate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = FakeConnection([_aggregate_row()], cagg_columns=2)
+    _patch_connection(monkeypatch, conn)
+    monkeypatch.setattr(
+        stock_fetcher,
+        "get_config_or",
+        lambda section, subsection, key, default: "raw",
+    )
+
+    asyncio.run(StockTradeRepository.fetch_trades(query(granularity="minute")))
+    assert "stock_trades_1min" not in conn.calls[0][0]
