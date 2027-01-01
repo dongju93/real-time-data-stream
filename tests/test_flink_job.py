@@ -56,9 +56,13 @@ def test_rendered_sql_uses_settings() -> None:
     assert ">= 0.03;" in sql
     assert ">= 4.0;" in sql
     assert "HAVING COUNT(*) >= 123;" in sql
-    # 세 규칙을 하나의 job 으로 묶는다
-    assert sql.count("INSERT INTO stock_anomalies") == 3
-    assert "EXECUTE STATEMENT SET" in sql and sql.rstrip().endswith("END;")
+    # 세 규칙을 sink 하나로 묶는다(Kafka sink 가 여럿이면 transactionalIdPrefix 충돌)
+    assert sql.count("INSERT INTO stock_anomalies") == 1
+    assert sql.count("UNION ALL") == 2
+    assert "CREATE TEMPORARY VIEW" not in sql
+    # 문자열 상수는 STRING 으로 고정해 CHAR 공백 채움을 막는다
+    assert "CAST('LOW' AS STRING)" in sql
+    assert "CAST('TRADE_BURST' AS STRING)" in sql
 
 
 def test_sink_columns_match_schema_contract() -> None:

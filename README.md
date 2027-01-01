@@ -228,7 +228,7 @@ docker compose up -d
 
   표본이 `min_samples` 미만이면 판정하지 않는다. `severity` 는 deviation ÷ threshold 가 3배 이상 `HIGH`, 2배 이상 `MEDIUM`, 그 외 `LOW`.
 - **출력**: `stock.anomalies`, key = ticker, value = JSON(`schema_version=1`). 필드 계약은 `anomaly/model.py` 모듈 설명에 있다.
-- 세 규칙은 `EXECUTE STATEMENT SET` 으로 한 job(`stock-anomaly-detection`)이 된다.
+- 세 규칙은 `UNION ALL` 로 묶여 Kafka sink 하나를 가진 한 job(`stock-anomaly-detection`)이 된다. job 은 exponential-delay 재시작 전략으로 일시 장애에서 스스로 복구한다.
 - 연속 데이터 생성기는 ticker 별 평균 회귀 랜덤워크 가격을 만들고, 낮은 확률로 가격·거래량 급변과 체결 몰림을 섞어 규칙을 검증할 수 있게 한다(`env.toml [stock_generator.price_model]`).
 
 ## API
