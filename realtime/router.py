@@ -19,10 +19,12 @@ multi-worker 시 각 프로세스 consumer 는 **서로 다른 group_id** 로 �
 """
 
 import asyncio
+import time
 from collections import defaultdict
 
 from utils.logger import logger_instance
 
+from .latency import LatencyTracker
 from .model import CdcTradeEvent
 
 logger = logger_instance("realtime")
@@ -90,6 +92,8 @@ class TickerRouter:
     def __init__(self, queue_maxsize: int = _SUBSCRIBER_QUEUE_MAXSIZE) -> None:
         self._subscribers: dict[str, set[Subscription]] = defaultdict(set)
         self._queue_maxsize: int = queue_maxsize
+        # DB 커밋 → 라우터 도착 지연(성능요구 #1 점검, #21).
+        self.commit_latency = LatencyTracker()
 
     def configure(self, queue_maxsize: int) -> None:
         """기동 시 구독자별 큐 크기를 설정값으로 바꾼다(새 구독부터 적용)."""
@@ -97,13 +101,14 @@ class TickerRouter:
             raise ValueError("queue_maxsize must be positive")
         self._queue_maxsize = queue_maxsize
 
-    def stats(self) -> dict[str, int]:
-        """운영 가시성(health/ready): 구독 수·종목 수·누적 drop 수(현재 구독 기준)."""
+    def stats(self) -> dict[str, object]:
+        """운영 가시성(health/ready): 구독·종목 수, 누적 drop, 커밋→도착 지연 분포."""
         subscriptions = [sub for subs in self._subscribers.values() for sub in subs]
         return {
             "subscriptions": len(subscriptions),
             "tickers": len(self._subscribers),
             "dropped": sum(sub.dropped for sub in subscriptions),
+            "commit_to_route_ms": self.commit_latency.summary(),
         }
 
     def subscribe(self, ticker: str) -> Subscription:
@@ -129,7 +134,10 @@ class TickerRouter:
         이어야 한다 — 여기서 블로킹하면 전체 소비가 멈춘다. 구독자가 없는 ticker
         이벤트는 그냥 버린다(아무도 보고 있지 않은 데이터).
         """
+        now_ms = time.time() * 1000
         for event in events:
+            if event.committed_at_ms is not None:
+                self.commit_latency.observe(now_ms - event.committed_at_ms)
             subscribers = self._subscribers.get(event.ticker)
             if not subscribers:
                 continue

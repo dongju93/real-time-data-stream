@@ -414,6 +414,11 @@ class StockDataGenerator:
         ]
 
 
+# 분산 삽입의 최소/최대 대기(초). 최소값이 COPY 호출 빈도의 상한(≈ 초당 20회)이다.
+_PACING_MIN_SLEEP = 0.05
+_PACING_MAX_SLEEP = 0.2
+
+
 @dataclass
 class StockDataInserter:
     """주식 데이터를 데이터베이스에 삽입하는 클래스"""
@@ -424,7 +429,7 @@ class StockDataInserter:
             logger.warning("🔴 삽입할 트레이드 데이터가 없습니다")
             return 0
 
-        logger.info(
+        logger.debug(
             f"💾 데이터베이스에 {len(trades)}건의 트레이드 데이터 고성능 삽입 시작"
         )
 
@@ -451,7 +456,7 @@ class StockDataInserter:
                     ],
                 )
 
-                logger.info(
+                logger.debug(
                     f"✅ {len(trades)}건의 트레이드 데이터 고성능 삽입 완료 (COPY 명령 사용)"
                 )
                 return len(trades)
@@ -499,20 +504,43 @@ class StockDataInserter:
         return inserted_count
 
     async def generate_distributed_and_insert(
-        self, generator: StockDataGenerator, trade_transaction_per_second: int
+        self,
+        generator: StockDataGenerator,
+        trade_transaction_per_second: int,
+        stop: asyncio.Event | None = None,
     ) -> int:
-        """10초간 분산된 데이터 생성과 동시에 데이터베이스에 삽입"""
-        logger.info(
-            f"🔄 {trade_transaction_per_second}건 분산 데이터 생성 및 삽입 프로세스 시작"
+        """향후 약 10초에 흩뿌린 체결을 **그 시각에 맞춰** 나눠 삽입한다.
+
+        예전에는 10초 분량을 한 번의 COPY 로 넣고 10초 쉬었다. 그러면 CDC 로는
+        10초마다 한 덩어리가 도착해 실시간 시세(1초 tick)가 대부분 비어 보이고,
+        체결 시각(event_time)도 실제 커밋 시각보다 최대 10초 앞선다. 이제는 체결
+        시각이 된 것만 약 100ms 단위로 모아 넣어 초당 유입률이 실제에 가깝고,
+        event_time ≈ 커밋 시각이 된다(성능 요구사항 #1 점검 전제).
+        """
+        trades = sorted(
+            generator.generate_distributed_trades(trade_transaction_per_second),
+            key=lambda trade: trade.event_time,
         )
+        inserted_count = 0
+        index = 0
+        while index < len(trades):
+            if stop is not None and stop.is_set():
+                break
+            now = datetime.now(tz=UTC)
+            due = index
+            while due < len(trades) and trades[due].event_time <= now:
+                due += 1
+            if due > index:
+                inserted_count += await self.insert_trades_batch(trades[index:due])
+                index = due
+                continue
+            wait = (trades[index].event_time - now).total_seconds()
+            await asyncio.sleep(min(max(wait, _PACING_MIN_SLEEP), _PACING_MAX_SLEEP))
 
-        # 10초간 각 초별로 다른 크기로 분산 데이터 생성
-        trades = generator.generate_distributed_trades(trade_transaction_per_second)
-
-        # 데이터베이스에 삽입
-        inserted_count = await self.insert_trades_batch(trades)
-
-        logger.info(f"🎯 분산 프로세스 완료: {inserted_count}건 데이터 생성 및 삽입")
+        logger.info(
+            f"분산 삽입 완료: {inserted_count}건",
+            extra={"event": "generator.batch_inserted", "rows": inserted_count},
+        )
         return inserted_count
 
 
@@ -649,6 +677,7 @@ class StockDataGeneratorService:
                 self._inserted_records = generated_records
                 batch_number += 1
 
+            await self._refresh_continuous_aggregate(range_start, range_end)
             self._state = "completed"
         except asyncio.CancelledError:
             self._state = "stopped"
@@ -660,6 +689,37 @@ class StockDataGeneratorService:
             logger.exception("Historical stock data seed failed", exc_info=exc)
         finally:
             self._finished_at = datetime.now(tz=UTC)
+
+    async def _refresh_continuous_aggregate(
+        self, range_start: datetime, range_end: datetime
+    ) -> None:
+        """과거 구간에 넣은 시드를 1분 continuous aggregate 에 반영한다.
+
+        자동 정책은 최근 1시간만 다시 계산하므로, 과거로 흩뿌린 시드는 직접
+        refresh 해야 집계 조회(continuous aggregate 경로)에 보인다. 실패해도
+        시드 자체는 성공이다 — 집계 조회는 뷰가 없으면 원본 경로로 동작한다.
+        """
+        # 끝난 분까지만 materialize 한다. 아직 열린 분을 포함하면 watermark 가
+        # 앞당겨져 그 분에 들어올 실시간 체결이 real-time aggregation 에서 빠진다.
+        start = range_start.replace(second=0, microsecond=0)
+        end = range_end.replace(second=0, microsecond=0)
+        try:
+            async with get_connection() as conn:
+                # CALL 은 트랜잭션 블록 밖에서 실행해야 한다(asyncpg 기본 autocommit).
+                await conn.execute(
+                    "CALL refresh_continuous_aggregate('stock_trades_1min', $1::timestamptz, $2::timestamptz)",
+                    start,
+                    end,
+                )
+            logger.info(
+                "Continuous aggregate refreshed for historical seed",
+                extra={"event": "generator.cagg_refreshed"},
+            )
+        except Exception as exc:
+            logger.warning(
+                f"Continuous aggregate refresh skipped: {exc}",
+                extra={"event": "generator.cagg_refresh_failed"},
+            )
 
     async def _run(self) -> None:
         """설정에 따라 주식 데이터를 생성하고 삽입한다."""
@@ -686,6 +746,7 @@ class StockDataGeneratorService:
 
         try:
             while not self._stop.is_set():
+                batch_started = asyncio.get_running_loop().time()
                 try:
                     min_size = min_batch_size
                     max_size = trade_transaction_per_second * max_batch_multiplier
@@ -697,7 +758,9 @@ class StockDataGeneratorService:
                     )
 
                     inserted_count = await inserter.generate_distributed_and_insert(
-                        generator, trade_transaction_per_second=random_batch_size
+                        generator,
+                        trade_transaction_per_second=random_batch_size,
+                        stop=self._stop,
                     )
                     self._inserted_records += inserted_count
                     logger.info(
@@ -709,9 +772,12 @@ class StockDataGeneratorService:
                 except Exception as e:
                     logger.error(f"❌ 데이터 삽입 중 오류 발생: {e}")
 
+                # 분산 삽입이 이미 약 10초를 썼으므로 남은 시간만 쉰다.
+                elapsed = asyncio.get_running_loop().time() - batch_started
                 try:
                     await asyncio.wait_for(
-                        self._stop.wait(), timeout=distribution_seconds
+                        self._stop.wait(),
+                        timeout=max(0.0, distribution_seconds - elapsed),
                     )
                 except TimeoutError:
                     pass

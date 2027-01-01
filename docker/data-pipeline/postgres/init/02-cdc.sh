@@ -24,8 +24,11 @@ CREATE ROLE :"cdc_user" WITH REPLICATION LOGIN PASSWORD :'cdc_password';
 GRANT CONNECT ON DATABASE :"db_name" TO :"cdc_user";
 GRANT USAGE ON SCHEMA public TO :"cdc_user";
 
--- 3. publication 생성, chunk 기반으로 모든 테이블 변경사항 추적 필요
-CREATE PUBLICATION dbz_publication FOR ALL TABLES;
+-- 3. publication 생성, chunk 기반으로 모든 테이블 변경사항 추적 필요.
+--    INSERT 만 발행한다. 앱은 신규 체결(op=c)만 쓰고, DELETE/UPDATE 까지 발행하면
+--    replica identity 가 없는 테이블(continuous aggregate 의 materialized hypertable)
+--    에 대한 DELETE 가 막혀 stock_trades_1min refresh 가 실패한다.
+CREATE PUBLICATION dbz_publication FOR ALL TABLES WITH (publish = 'insert');
 ALTER PUBLICATION dbz_publication OWNER TO :"cdc_user";
 
 -- 4. 복제 슬롯 생성, WAL 변경사항 추적

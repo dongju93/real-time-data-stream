@@ -37,15 +37,20 @@ async def connect() -> asyncpg.Connection:
     )
 
 
-async def insert_trades(ticker: str, prices: Sequence[float], volume: int = 100,
-                        volumes: Sequence[int] | None = None) -> None:
+async def insert_trades(
+    ticker: str,
+    prices: Sequence[float],
+    volume: int = 100,
+    volumes: Sequence[int] | None = None,
+    event_times: Sequence[datetime] | None = None,
+) -> None:
     """한 트랜잭션으로 체결을 넣는다(CDC 가 그대로 Kafka 로 흘려보낸다)."""
     now = datetime.now(tz=UTC)
     rows: list[tuple[Any, ...]] = []
     for index, price in enumerate(prices):
         rows.append(
             (
-                now,
+                event_times[index] if event_times is not None else now,
                 uuid.uuid4(),
                 ticker,
                 Decimal(f"{price:.2f}"),
@@ -84,3 +89,39 @@ async def sse_events(
 
 async def wait_for(predicate_coro: Any, timeout: float) -> Any:
     return await asyncio.wait_for(predicate_coro, timeout=timeout)
+
+
+async def refresh_minute_aggregate(start: datetime, end: datetime) -> None:
+    conn = await connect()
+    try:
+        await conn.execute(
+            "CALL refresh_continuous_aggregate('stock_trades_1min', $1::timestamptz, $2::timestamptz)", start, end
+        )
+    finally:
+        await conn.close()
+
+
+async def raw_aggregate(
+    ticker: str, interval: str, start: datetime, end: datetime
+) -> list[dict[str, Any]]:
+    """원본 테이블 기준 OHLCV — continuous aggregate 경로 결과와 비교용."""
+    conn = await connect()
+    try:
+        rows = await conn.fetch(
+            f"""
+            SELECT time_bucket('{interval}', event_time) AS event_time, ticker,
+                   first(price, event_time) AS open, max(price) AS high,
+                   min(price) AS low, last(price, event_time) AS close,
+                   sum(volume) AS volume, count(*) AS trade_count
+            FROM stock_trades
+            WHERE ticker = $1 AND event_time BETWEEN $2 AND $3
+            GROUP BY 1, ticker
+            ORDER BY 1 DESC
+            """,
+            ticker,
+            start,
+            end,
+        )
+    finally:
+        await conn.close()
+    return [dict(row) for row in rows]

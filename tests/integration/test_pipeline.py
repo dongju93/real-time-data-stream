@@ -8,7 +8,15 @@ import httpx
 import pytest
 import websockets
 
-from tests.integration.pipeline import insert_trades, sse_events
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from tests.integration.pipeline import (
+    insert_trades,
+    raw_aggregate,
+    refresh_minute_aggregate,
+    sse_events,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -80,6 +88,48 @@ def test_history_api_returns_inserted_trades(base_url: str) -> None:
         timeout=10,
     ).json()
     assert sum(bucket["trade_count"] for bucket in aggregated["data"]) == 3
+
+
+def test_continuous_aggregate_matches_raw_aggregation(base_url: str) -> None:
+    """집계 조회의 continuous aggregate 경로(#21 성능 개선)가 원본 집계와 같은 값을 낸다."""
+    ticker = _ticker("CAGG")
+    base = (datetime.now(tz=UTC) - timedelta(hours=2)).replace(second=0, microsecond=0)
+    # 5분에 걸쳐 분 경계 양쪽에 체결을 흩뿌린다
+    times = [base + timedelta(seconds=17 * i) for i in range(20)]
+    prices = [100 + (i * 7) % 11 for i in range(20)]
+    volumes = [1 + i for i in range(20)]
+    asyncio.run(
+        insert_trades(ticker, prices, volumes=volumes, event_times=times)
+    )
+    asyncio.run(refresh_minute_aggregate(base - timedelta(minutes=1), base + timedelta(minutes=10)))
+
+    # 분 경계에 맞지 않는 범위: 가장자리는 원본, 안쪽은 분 버킷에서 계산된다
+    start = base + timedelta(seconds=25)
+    end = base + timedelta(minutes=4, seconds=40)
+    for granularity, interval in (("minute", "1 minute"), ("hour", "1 hour")):
+        response = httpx.get(
+            f"{base_url}/api/v1/stock",
+            params={
+                "ticker": ticker,
+                "granularity": granularity,
+                "startTime": start.isoformat(),
+                "endTime": end.isoformat(),
+            },
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["metadata"]["aggregate_source"] == "continuous_aggregate"
+
+        expected = asyncio.run(raw_aggregate(ticker, interval, start, end))
+        actual = body["data"]
+        assert len(actual) == len(expected)
+        for got, want in zip(actual, expected, strict=True):
+            assert datetime.fromisoformat(got["event_time"]) == want["event_time"]
+            for key in ("open", "high", "low", "close"):
+                assert Decimal(got[key]) == want[key], (granularity, key)
+            assert got["volume"] == want["volume"]
+            assert got["trade_count"] == want["trade_count"]
 
 
 def test_flink_detects_anomalies_and_sse_delivers_them(base_url: str) -> None:

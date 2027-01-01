@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import time
 from collections.abc import Callable
 
 from fastapi import WebSocket
@@ -325,6 +326,7 @@ class TickStreamer:
             status=status,
             stale=stale,
             dropped_events=self.dropped_events,
+            sent_at_ms=int(time.time() * 1000),
         )
         try:
             # 느린 클라이언트(수신 버퍼가 차서 send 가 막힘)가 연결 태스크를 무한히

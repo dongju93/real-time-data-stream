@@ -47,6 +47,9 @@ class TradeHighAndLow(TypedDict):
     # 이 연결에서 구독 큐 초과로 버려진 체결 누계(#19 backpressure 가시성).
     # 0 이 아니면 클라이언트가 처리 속도를 따라가지 못하고 있다는 뜻이다.
     dropped_events: int
+    # 서버가 이 메시지를 보낸 시각(epoch ms). 클라이언트 수신 시각과의 차이가
+    # 서버 → 클라이언트 구간 지연이다(성능요구 #1 점검, docs/performance-scenarios.md).
+    sent_at_ms: int
 
 
 class RealtimeTickUpdate(BaseModel):
@@ -220,6 +223,14 @@ class CdcTradeEvent(BaseModel):
         str | None,
         Field(max_length=10, description="시장 코드 — DDL 상 NULL 허용"),
     ] = None
+    committed_at_ms: Annotated[
+        int | None,
+        Field(
+            ge=0,
+            description="PostgreSQL 트랜잭션 커밋 시각(epoch ms, Debezium source.ts_ms)"
+            " — DB 커밋 → 전송 지연 측정(성능요구 #1)용",
+        ),
+    ] = None
 
     # fan-out(#3) 시 여러 WS 연결이 같은 이벤트를 공유하므로 불변으로 고정한다.
     model_config = {"frozen": True}
@@ -281,6 +292,10 @@ def parse_cdc_message(raw: bytes | str | None) -> CdcTradeEvent | None:
         )
 
     try:
-        return CdcTradeEvent.model_validate(envelope.after)
+        commit_ts = (envelope.source or {}).get("ts_ms")
+        image = envelope.after
+        if isinstance(commit_ts, int) and not isinstance(commit_ts, bool):
+            image = {**image, "committed_at_ms": commit_ts}
+        return CdcTradeEvent.model_validate(image)
     except ValidationError as e:
         raise CdcMessageParseError(f"Invalid trade event in 'after': {e}") from e
