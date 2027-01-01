@@ -15,11 +15,34 @@ connector_file=${CONNECTOR_FILE:-${script_dir}/postgres-stock-connector.json}
 max_attempts=${CONNECT_MAX_ATTEMPTS:-60}
 attempt=1
 
+# Compose env 파일을 셸 코드로 실행하지 않고 KEY=VALUE 로만 읽는다.
+# (compose 가 허용하는 `abc(def)` 같은 비밀번호도 그대로 전달된다)
+# 이미 환경 변수로 설정된 값이 우선한다. 값을 감싼 따옴표 한 쌍은 벗긴다.
+load_env_file() {
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line=${line%"$(printf '\r')"}
+    case "${line}" in
+      ''|'#'*) continue ;;
+    esac
+    line=${line#export }
+    key=${line%%=*}
+    [ "${key}" = "${line}" ] && continue
+    value=${line#*=}
+    case "${key}" in
+      *[!A-Za-z0-9_]*|[0-9]*) continue ;;
+    esac
+    case "${value}" in
+      \"*\") value=${value#\"}; value=${value%\"} ;;
+      \'*\') value=${value#\'}; value=${value%\'} ;;
+    esac
+    if ! printenv "${key}" >/dev/null 2>&1; then
+      export "${key}=${value}"
+    fi
+  done < "$1"
+}
+
 if [ -f "${env_file}" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "${env_file}"
-  set +a
+  load_env_file "${env_file}"
 fi
 : "${POSTGRES_USER:=postgres}"
 export POSTGRES_USER
