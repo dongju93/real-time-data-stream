@@ -20,6 +20,18 @@ def _ticker(prefix: str) -> str:
     return f"{prefix}{suffix}"
 
 
+def test_health_endpoints(base_url: str) -> None:
+    live = httpx.get(f"{base_url}/api/v1/health/live", timeout=10)
+    assert live.status_code == 200
+
+    ready = httpx.get(f"{base_url}/api/v1/health/ready", timeout=10)
+    assert ready.status_code == 200, ready.text
+    body = ready.json()
+    assert body["checks"]["database"]["status"] == "ok"
+    assert body["checks"]["kafka_stock_trades"]["running"] is True
+    assert body["checks"]["kafka_anomalies"]["running"] is True
+
+
 def test_committed_trades_reach_websocket_candle(base_url: str) -> None:
     ticker = _ticker("WS")
     ws_url = base_url.replace("http", "ws", 1) + "/api/v1/stock/real-time"

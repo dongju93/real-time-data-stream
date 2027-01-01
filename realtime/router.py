@@ -25,7 +25,7 @@ from utils.logger import logger_instance
 
 from .model import CdcTradeEvent
 
-logger = logger_instance()
+logger = logger_instance("realtime")
 
 # 구독자별 이벤트 버퍼 상한. 느린 WS 소비자가 있어도 라우터(=consumer 루프)가
 # 절대 블로킹되지 않도록 유한 큐를 쓴다. 큐가 가득 차면 가장 오래된 이벤트를
@@ -90,6 +90,21 @@ class TickerRouter:
     def __init__(self, queue_maxsize: int = _SUBSCRIBER_QUEUE_MAXSIZE) -> None:
         self._subscribers: dict[str, set[Subscription]] = defaultdict(set)
         self._queue_maxsize: int = queue_maxsize
+
+    def configure(self, queue_maxsize: int) -> None:
+        """기동 시 구독자별 큐 크기를 설정값으로 바꾼다(새 구독부터 적용)."""
+        if queue_maxsize < 1:
+            raise ValueError("queue_maxsize must be positive")
+        self._queue_maxsize = queue_maxsize
+
+    def stats(self) -> dict[str, int]:
+        """운영 가시성(health/ready): 구독 수·종목 수·누적 drop 수(현재 구독 기준)."""
+        subscriptions = [sub for subs in self._subscribers.values() for sub in subs]
+        return {
+            "subscriptions": len(subscriptions),
+            "tickers": len(self._subscribers),
+            "dropped": sum(sub.dropped for sub in subscriptions),
+        }
 
     def subscribe(self, ticker: str) -> Subscription:
         """해당 ticker 의 새 구독을 만든다(연결 시작/ticker 전환 시 호출)."""

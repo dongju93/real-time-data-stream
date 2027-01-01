@@ -22,13 +22,18 @@ from utils.logger import logger_instance
 from .model import RealtimeTickUpdate, TickData, TickStreamStatus, TradeHighAndLow
 from .router import Subscription, ticker_router
 
-logger = logger_instance()
+logger = logger_instance("realtime")
 
 # 갱신 요청이 없을 때 receive_json 이 무한 대기하지 않도록 하는 상한(초).
 # 타임아웃마다 루프가 깨어나 취소 신호에 응답한다.
 _TICK_UPDATE_TIMEOUT_SECONDS = 60.0
 _CONSUMER_HEALTH_CHECK_SECONDS = 1.0
 _STALE_AFTER_TICK_WINDOWS = 2
+_DEFAULT_SEND_TIMEOUT_SECONDS = 5.0
+
+
+class SlowClientError(RuntimeError):
+    """캔들 전송이 send timeout 안에 끝나지 않음(#19): 연결을 1013 으로 닫는다."""
 
 
 class _TickBucket:
@@ -86,8 +91,12 @@ class TickStreamer:
         websocket: WebSocket,
         consumer_health_check: Callable[[], None] | None = None,
         consumer_stale_check: Callable[[float], bool] | None = None,
+        send_timeout: float = _DEFAULT_SEND_TIMEOUT_SECONDS,
     ) -> None:
         self.ticker: str = ticker
+        self._send_timeout = send_timeout
+        # ticker 전환으로 교체된 구독들의 drop 누계(현재 구독분은 실시간으로 더한다).
+        self._dropped_before: int = 0
         self.tick: int = tick
         self.websocket: WebSocket = websocket
         self._consumer_health_check = consumer_health_check
@@ -105,6 +114,11 @@ class TickStreamer:
     def close(self) -> None:
         """연결 종료 시 라우터 구독을 해제한다(동기, 중복 호출 무해)."""
         ticker_router.unsubscribe(self._subscription)
+
+    @property
+    def dropped_events(self) -> int:
+        """이 연결에서 구독 큐 초과로 버려진 체결 수(ticker 전환 전 포함)."""
+        return self._dropped_before + self._subscription.dropped
 
     def _apply_update(self, ticker: str, tick: int) -> None:
         """클라이언트의 갱신 요청을 연결 상태에 경쟁 조건 없이 반영한다.
@@ -126,6 +140,7 @@ class TickStreamer:
             old = self._subscription
             self._subscription = ticker_router.subscribe(ticker)
             ticker_router.unsubscribe(old)
+            self._dropped_before += old.dropped
             self._bucket.reset()
             self._stream_started_at = None
             self._last_event_at = None
@@ -262,7 +277,7 @@ class TickStreamer:
                 if restart_window or subscription is not self._subscription:
                     continue
                 await self._flush(ticker, tick)
-        except (asyncio.CancelledError, WebSocketDisconnect):
+        except (asyncio.CancelledError, WebSocketDisconnect, SlowClientError):
             raise
         except Exception as e:
             logger.error(f"Data streaming error: {e}")
@@ -302,15 +317,24 @@ class TickStreamer:
                     volume=0,
                 )
 
-        await self.websocket.send_json(
-            TradeHighAndLow(
-                type="candle_tick",
-                ticker=ticker,
-                data=data,
-                current_tick=tick,
-                status=status,
-                stale=stale,
-            )
+        message = TradeHighAndLow(
+            type="candle_tick",
+            ticker=ticker,
+            data=data,
+            current_tick=tick,
+            status=status,
+            stale=stale,
+            dropped_events=self.dropped_events,
         )
+        try:
+            # 느린 클라이언트(수신 버퍼가 차서 send 가 막힘)가 연결 태스크를 무한히
+            # 붙잡지 않도록 상한을 둔다. 초과하면 연결을 정리한다(#19).
+            await asyncio.wait_for(
+                self.websocket.send_json(message), timeout=self._send_timeout
+            )
+        except TimeoutError as exc:
+            raise SlowClientError(
+                f"candle send exceeded {self._send_timeout:.1f}s"
+            ) from exc
         self._bucket.reset()
         self._last_sent_at = asyncio.get_running_loop().time()

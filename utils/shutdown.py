@@ -23,7 +23,7 @@ from typing import Any
 
 from .logger import logger_instance
 
-logger = logger_instance()
+logger = logger_instance("lifecycle")
 
 _SIGNALS = (signal.SIGINT, signal.SIGTERM)
 

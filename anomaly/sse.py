@@ -27,7 +27,7 @@ from .broadcaster import AnomalyBroadcaster
 from .model import AnomalyEvent, AnomalyFilter
 from .settings import AnomalyStreamSettings
 
-logger = logger_instance()
+logger = logger_instance("anomaly")
 
 type ConsumerHealth = Literal["ok", "stale", "unavailable", "failed"]
 

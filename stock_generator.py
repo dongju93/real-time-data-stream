@@ -17,7 +17,7 @@ from database.connector import get_connection
 from utils.config_loader import get_config, get_section
 from utils.logger import logger_instance
 
-logger = logger_instance()
+logger = logger_instance("generator")
 
 GenerationMode = Literal["continuous", "historical"]
 GenerationState = Literal["idle", "running", "completed", "failed", "stopped"]
