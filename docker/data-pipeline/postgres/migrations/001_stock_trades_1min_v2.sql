@@ -4,6 +4,7 @@
 --   docker compose exec -T postgres-stock psql -U postgres -d stock \
 --     -f - < postgres/migrations/001_stock_trades_1min_v2.sql
 --
+-- 002_publication_insert_only.sql 을 먼저 적용한다(refresh 가 막히지 않도록).
 -- 마지막 CALL 은 지난 30일을 다시 materialize 한다(데이터 양에 따라 수십 초).
 -- 적용 전까지 앱은 분/시간/일 집계를 원본 테이블에서 계산한다(자동 감지).
 
