@@ -272,7 +272,7 @@ docker compose up -d
   - Description: 지난 거래내역에 대한 조회 요청 시 RestAPI 로 제공한다
   - 동작: duration·ticker·tradeType·marketCode 조합과 시작/종료 시각 기간 조회, 분/시간/일 집계, pagination/cursor 를 지원하고, count·filters·aggregate metadata 를 포함한 표준 응답과 파라미터·빈 결과·범위 초과 검증 정책을 따른다
   - 구현/진행: 개발 항목 #7~#11
-  - 집계(`granularity`)는 가능하면 continuous aggregate `stock_trades_1min` 을 읽고, 응답 `metadata.aggregate_source`(`continuous_aggregate`·`raw`)로 경로를 알린다. 기존 DB 는 `docker/data-pipeline/postgres/migrations/001_stock_trades_1min_v2.sql` 을 적용해야 이 경로를 쓴다.
+  - 집계(`granularity`)는 가능하면 continuous aggregate `stock_trades_1min` 을 읽고, 응답 `metadata.aggregate_source`(`continuous_aggregate`·`raw`)로 경로를 알린다. 기존 DB 는 `docker/data-pipeline/postgres/migrations/` 의 `002_publication_insert_only.sql`, `001_stock_trades_1min_v2.sql` 을 차례로 적용해야 이 경로를 쓴다(002 가 없으면 continuous aggregate refresh 가 replica identity 오류로 실패한다).
 
 ### Health
 

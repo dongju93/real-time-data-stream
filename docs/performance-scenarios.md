@@ -90,7 +90,7 @@ README 의 측정(#11)에서 원본 첫 페이지는 API 평균 34ms 로 기준�
 
 - 범위 안쪽의 온전한 분은 continuous aggregate, 잘린 가장자리 분은 원본에서 계산해 합친다. 시가·종가는 분 버킷의 첫·마지막 체결 시각(`first_trade_at`·`last_trade_at`)으로 고르므로 원본 집계와 값이 같다(e2e 테스트 `test_continuous_aggregate_matches_raw_aggregation` 이 확인).
 - `tradeType` 필터가 있으면 분 버킷에 그 차원이 없어 원본 경로를 쓴다.
-- 기존 DB 는 `docker/data-pipeline/postgres/migrations/001_stock_trades_1min_v2.sql` 적용 전까지 자동으로 원본 경로를 쓴다.
+- 기존 DB 는 `docker/data-pipeline/postgres/migrations/002_publication_insert_only.sql` → `001_stock_trades_1min_v2.sql` 적용 전까지 자동으로 원본 경로를 쓴다.
 
 이 변경 뒤의 시나리오 3 수치는 아직 측정하지 않았다. 같은 환경에서 `run.sh` 를 다시 돌려 README 표에 "변경 후" 열로 추가한다.
 
