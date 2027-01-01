@@ -12,7 +12,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init/01-ddl.sql:/docker-entrypoint-initdb.d/01-ddl.sql:ro
-      - ./postgres/init/02-cdc.sql:/docker-entrypoint-initdb.d/02-cdc.sql:ro
+      - ./postgres/init/02-cdc.sh:/docker-entrypoint-initdb.d/02-cdc.sh:ro
     configs:
       - source: pg_conf
         target: /tmp/pg_hba.conf

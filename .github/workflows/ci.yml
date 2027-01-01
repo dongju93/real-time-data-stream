@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # 시스템(Actions) Python 을 쓰고 uv 가 Python 을 내려받지 않게 한다.
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+          UV_PYTHON_DOWNLOADS: never
+        run: uv sync --locked
+
+      - name: Byte-compile
+        run: uv run --no-sync python -m compileall -q main.py stock_generator.py anomaly database history messaging realtime utils
+
+      - name: Unit tests
+        run: uv run --no-sync pytest -q
