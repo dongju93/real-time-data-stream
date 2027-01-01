@@ -1,6 +1,6 @@
 services:
   postgres-stock:
-    image: timescale/timescaledb:latest-pg16
+    image: timescale/timescaledb:2.20.3-pg16
     container_name: postgres-stock
     env_file:
       - .env.compose.local
