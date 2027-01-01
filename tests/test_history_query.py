@@ -231,7 +231,7 @@ def test_aggregate_uses_continuous_aggregate_with_raw_edges(
     assert "first(open_price, first_trade_at)" in sql
     assert "time_bucket('1 hour', bucket)" in sql
     # 온전한 분 [10:01, 12:15) 은 분 버킷, 잘린 가장자리는 원본에서 계산
-    assert params[:6] == [
+    assert list(params[:6]) == [
         "AAPL",
         datetime(2026, 7, 1, 10, 1, tzinfo=UTC),
         datetime(2026, 7, 1, 12, 15, tzinfo=UTC),
@@ -282,7 +282,7 @@ def test_unbounded_aggregate_reads_view_only(monkeypatch: pytest.MonkeyPatch) ->
     sql, params = conn.calls[0]
     assert "FROM stock_trades_1min" in sql
     assert "UNION ALL" not in sql
-    assert params == [1001]
+    assert list(params) == [1001]
 
 
 def test_raw_setting_disables_continuous_aggregate(

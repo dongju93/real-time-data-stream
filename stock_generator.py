@@ -677,7 +677,7 @@ class StockDataGeneratorService:
             async with get_connection() as conn:
                 # CALL 은 트랜잭션 블록 밖에서 실행해야 한다(asyncpg 기본 autocommit).
                 await conn.execute(
-                    "CALL refresh_continuous_aggregate('stock_trades_1min', $1, $2)",
+                    "CALL refresh_continuous_aggregate('stock_trades_1min', $1::timestamptz, $2::timestamptz)",
                     start,
                     end,
                 )

@@ -95,7 +95,7 @@ async def refresh_minute_aggregate(start: datetime, end: datetime) -> None:
     conn = await connect()
     try:
         await conn.execute(
-            "CALL refresh_continuous_aggregate('stock_trades_1min', $1, $2)", start, end
+            "CALL refresh_continuous_aggregate('stock_trades_1min', $1::timestamptz, $2::timestamptz)", start, end
         )
     finally:
         await conn.close()
