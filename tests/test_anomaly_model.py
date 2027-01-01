@@ -39,6 +39,13 @@ def test_burst_without_trade_and_baseline() -> None:
     assert "812 trades in 10s" in event.description
 
 
+def test_char_padded_enums_are_trimmed() -> None:
+    event = parse_anomaly_message(anomaly_message(severity="LOW   ", anomaly_type="PRICE_SPIKE "))
+    assert event is not None
+    assert event.severity == "LOW"
+    assert event.anomaly_type == "PRICE_SPIKE"
+
+
 def test_tombstone_is_ignored() -> None:
     assert parse_anomaly_message(None) is None
 
