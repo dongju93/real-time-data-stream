@@ -22,6 +22,9 @@ project-includes = ["**/*.py*", "**/*.ipynb"]
 # sys.path 에 있어야 한다. 항상 저장소 루트에서 `uv run pytest` 로 실행할 것.
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "integration: needs the docker compose pipeline and a running app (RTDS_E2E_BASE_URL)",
+]
 
 [dependency-groups]
 dev = ["pytest==9.1.1"]

@@ -39,3 +39,88 @@ jobs:
 
       - name: Unit tests
         run: uv run --no-sync pytest -q
+
+  e2e:
+    # DB 커밋 → Debezium → Kafka → 앱(WebSocket) / Flink → 앱(SSE) 전 구간 검증.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: docker/data-pipeline/docker-compose.yaml
+      RTDS__DATABASE__CREDENTIALS__USER: postgres
+      RTDS__DATABASE__CREDENTIALS__PASSWORD: e2e-postgres-password
+      RTDS_E2E_BASE_URL: http://127.0.0.1:8000
+      UV_PYTHON_PREFERENCE: only-system
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Write compose env file
+        run: |
+          cat > docker/data-pipeline/.env.compose.local <<'ENV'
+          POSTGRES_PASSWORD=e2e-postgres-password
+          POSTGRES_DB=stock
+          CDC_USER=debezium
+          CDC_PASSWORD=e2e-cdc-password
+          ENV
+
+      - name: Start pipeline containers
+        run: |
+          docker compose up -d --wait --wait-timeout 300 \
+            postgres-stock broker debezium-connect jobmanager taskmanager
+
+      - name: Register Debezium connector
+        run: ./docker/data-pipeline/debezium/register-connector.sh
+
+      - name: Wait for connector task
+        run: |
+          for _ in $(seq 1 60); do
+            state=$(curl -fsS http://localhost:8083/connectors/stock-trades-connector/status \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d.get("tasks") or [{}]; print(d["connector"]["state"], t[0].get("state"))' || true)
+            echo "connector: ${state}"
+            [ "${state}" = "RUNNING RUNNING" ] && exit 0
+            sleep 2
+          done
+          curl -sS http://localhost:8083/connectors/stock-trades-connector/status
+          exit 1
+
+      - name: Submit Flink anomaly job
+        env:
+          PYTHON_CMD: uv run --no-sync python
+        run: ./docker/data-pipeline/flink/submit-anomaly-job.sh
+
+      - name: Start application
+        run: |
+          nohup uv run --no-sync uvicorn main:stock_streamer --host 127.0.0.1 --port 8000 \
+            > app-e2e.log 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS "${RTDS_E2E_BASE_URL}/openapi.json" >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          cat app-e2e.log
+          exit 1
+
+      - name: Integration tests
+        run: uv run --no-sync pytest -q tests/integration -rs
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          echo "::group::app"; cat app-e2e.log || true; echo "::endgroup::"
+          for service in postgres-stock broker debezium-connect jobmanager taskmanager; do
+            echo "::group::${service}"; docker compose logs --tail 300 "${service}" || true; echo "::endgroup::"
+          done
+          echo "::group::flink jobs"; curl -sS http://localhost:8081/jobs/overview || true; echo "::endgroup::"
+          echo "::group::kafka topics"
+          docker compose exec -T broker /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || true
+          echo "::endgroup::"

@@ -56,20 +56,10 @@ CREATE INDEX idx_stock_trades_market_time ON stock_trades (market_code, event_ti
 -- 고유 거래 ID 보장
 CREATE UNIQUE INDEX idx_stock_trades_trade_id_unique ON stock_trades (trade_id, event_time);
 
--- 여기까지 실행
-
 -- 5. 데이터 보존 정책
 -- 2년 이후 데이터 자동 삭제 정책
 SELECT
    add_retention_policy ('stock_trades', INTERVAL '2 years');
-
--- 정책 확인
-SELECT
-   *
-FROM
-   timescaledb_information.policy_stats
-WHERE
-   hypertable_name = 'stock_trades';
 
 -- 6. 연속 집계
 -- 1분 단위 OHLCV 데이터 연속 집계
@@ -129,42 +119,3 @@ ALTER TABLE stock_trades
 ALTER COLUMN volume
 SET
    STATISTICS 1000;
-
--- 8. 성능 모니터링
--- 하이퍼테이블 상태 확인
-SELECT
-   *
-FROM
-   timescaledb_information.hypertables
-WHERE
-   hypertable_name = 'stock_trades';
-
--- 청크 정보 확인
-SELECT
-   chunk_name,
-   range_start,
-   range_end,
-   is_compressed
-FROM
-   timescaledb_information.chunks
-WHERE
-   hypertable_name = 'stock_trades'
-ORDER BY
-   range_start DESC
-LIMIT
-   10;
-
--- 압축률 확인
-SELECT
-   pg_size_pretty(before_compression_total_bytes) AS before_compression,
-   pg_size_pretty(after_compression_total_bytes) AS after_compression,
-   ROUND(
-      100 - (
-         after_compression_total_bytes::numeric / before_compression_total_bytes::numeric * 100
-      ),
-      2
-   ) AS compression_ratio
-FROM
-   timescaledb_information.compression_stats
-WHERE
-   hypertable_name = 'stock_trades';
