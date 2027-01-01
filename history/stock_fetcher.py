@@ -26,7 +26,7 @@ from utils import logger_instance
 
 from .validation_mixins import UppercaseAlphabetValidationMixin
 
-logger = logger_instance()
+logger = logger_instance("history")
 
 MAX_QUERY_RANGE = timedelta(days=30)
 MAX_QUERY_DURATION_MINUTES = int(MAX_QUERY_RANGE.total_seconds() // 60)

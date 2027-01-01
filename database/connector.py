@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, SecretStr
 from utils.config_loader import get_config, get_config_or
 from utils.logger import logger_instance
 
-logger = logger_instance()
+logger = logger_instance("database")
 
 
 class DatabaseSettings(BaseModel):

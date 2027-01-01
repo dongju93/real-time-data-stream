@@ -29,7 +29,7 @@ from utils.logger import logger_instance
 
 from .config import KafkaSettings, load_anomaly_kafka_settings, load_kafka_settings
 
-logger = logger_instance()
+logger = logger_instance("kafka")
 
 # 한 번의 consume() 호출로 최대 몇 건을 받을지. executor 왕복 비용을 배치에
 # 분산해 처리량을 높인다. timeout 은 데이터가 없어도 루프가 주기적으로 깨어나
@@ -39,6 +39,9 @@ _CONSUME_TIMEOUT_SECONDS = 1.0
 _CONSUME_INITIAL_BACKOFF_SECONDS = 0.5
 _CONSUME_MAX_BACKOFF_SECONDS = 10.0
 _CONSUME_FATAL_ERROR_THRESHOLD = 5
+# 치명 오류 후 consumer 를 새로 만들어 다시 구독하기까지의 대기(지수 backoff, #19).
+_RESTART_INITIAL_BACKOFF_SECONDS = 1.0
+_RESTART_MAX_BACKOFF_SECONDS = 60.0
 
 
 class FatalConsumerError(RuntimeError):
@@ -88,6 +91,7 @@ class KafkaBatchConsumer[T]:
         self._fatal_error: BaseException | None = None
         self._started_at: float | None = None
         self._last_message_at: float | None = None
+        self._restart_count: int = 0
 
     def set_event_handler(self, handler: Callable[[list[T]], None] | None) -> None:
         """파싱된 이벤트 배치를 받을 콜백을 등록한다.
@@ -136,6 +140,7 @@ class KafkaBatchConsumer[T]:
             "skipped": self._skipped_count,
             "parse_failures": self._parse_failure_count,
             "consume_errors": self._consume_error_count,
+            "restarts": self._restart_count,
         }
 
     async def create(self) -> None:
@@ -159,15 +164,84 @@ class KafkaBatchConsumer[T]:
         # 브로커가 잠시 죽어 있어도 여기서 예외가 나지 않는다. librdkafka 는
         # 백그라운드에서 지연 연결하므로, 앱은 기동되고 연결 실패는 소비 루프의
         # 에러 로그로 드러난다(운영 복원력).
-        self._consumer = AIOConsumer(settings.to_consumer_config())
-        await self._consumer.subscribe([settings.topic])
+        await self._open(settings)
 
         self._consume_task = asyncio.create_task(
-            self._consume_loop(), name=f"kafka-{self.name}-consume-loop"
+            self._supervise(), name=f"kafka-{self.name}-consume-loop"
         )
         logger.info(
             f"Kafka {self.name} consumer subscribed to '{settings.topic}' "
-            f"(bootstrap={settings.bootstrap_servers}, group={settings.group_id})"
+            f"(bootstrap={settings.bootstrap_servers}, group={settings.group_id})",
+            extra={"event": "kafka.consumer_started", "consumer": self.name},
+        )
+
+    async def _open(self, settings: KafkaSettings) -> None:
+        self._consumer = AIOConsumer(settings.to_consumer_config())
+        await self._consumer.subscribe([settings.topic])
+
+    async def _supervise(self) -> None:
+        """소비 루프를 돌리고, 치명 오류로 끝나면 consumer 를 새로 만들어 재시작한다.
+
+        치명 상태(`fatal`)인 동안 스트림 계층은 연결을 오류로 닫는다(WS 1011,
+        SSE `error`). 재생성에 성공하면 fatal 을 지워 새 연결을 다시 받는다.
+        재생성 자체가 실패해도 backoff 를 늘려 계속 시도한다 — 브로커 장애는
+        대개 일시적이고, 프로세스를 죽이는 것보다 스스로 회복하는 편이 낫다.
+        """
+        backoff = _RESTART_INITIAL_BACKOFF_SECONDS
+        while True:
+            try:
+                await self._consume_loop()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._fatal_error is None:
+                    self._fatal_error = exc
+                logger.error(
+                    f"Kafka {self.name} consumer failed; restarting in {backoff:.1f}s",
+                    extra={
+                        "event": "kafka.consumer_fatal",
+                        "consumer": self.name,
+                        "error": repr(exc),
+                        "restart_in_seconds": backoff,
+                    },
+                )
+
+            while True:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _RESTART_MAX_BACKOFF_SECONDS)
+                try:
+                    await self._restart()
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        f"Kafka {self.name} consumer restart failed: {exc}",
+                        extra={"event": "kafka.consumer_restart_failed",
+                               "consumer": self.name},
+                    )
+            backoff = _RESTART_INITIAL_BACKOFF_SECONDS
+
+    async def _restart(self) -> None:
+        old = self._consumer
+        self._consumer = None
+        if old is not None:
+            try:
+                await old.close()
+            except Exception as exc:
+                logger.warning(f"Kafka {self.name} consumer close failed: {exc}")
+        assert self._settings is not None
+        await self._open(self._settings)
+        self._fatal_error = None
+        self._recovering = False
+        self._restart_count += 1
+        self._started_at = asyncio.get_running_loop().time()
+        self._last_message_at = None
+        logger.info(
+            f"Kafka {self.name} consumer restarted",
+            extra={"event": "kafka.consumer_restarted", "consumer": self.name,
+                   "restarts": self._restart_count},
         )
 
     async def close(self) -> None:
@@ -227,15 +301,13 @@ class KafkaBatchConsumer[T]:
                     or consecutive_errors >= _CONSUME_FATAL_ERROR_THRESHOLD
                 ):
                     self._fatal_error = e
-                    logger.error(
-                        f"Kafka {self.name} consume loop fatal error after "
-                        f"{consecutive_errors} consecutive failures: {e}"
-                    )
                     raise
 
                 logger.warning(
                     f"Kafka {self.name} consume loop error; retrying in "
-                    f"{backoff:.1f}s (consecutive_failures={consecutive_errors}): {e}"
+                    f"{backoff:.1f}s (consecutive_failures={consecutive_errors}): {e}",
+                    extra={"event": "kafka.consume_error", "consumer": self.name,
+                           "consecutive_failures": consecutive_errors},
                 )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, _CONSUME_MAX_BACKOFF_SECONDS)

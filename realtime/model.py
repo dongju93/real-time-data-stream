@@ -44,6 +44,9 @@ class TradeHighAndLow(TypedDict):
     current_tick: int
     status: TickStreamStatus
     stale: bool
+    # 이 연결에서 구독 큐 초과로 버려진 체결 누계(#19 backpressure 가시성).
+    # 0 이 아니면 클라이언트가 처리 속도를 따라가지 못하고 있다는 뜻이다.
+    dropped_events: int
 
 
 class RealtimeTickUpdate(BaseModel):

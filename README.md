@@ -239,6 +239,9 @@ docker compose up -d
   - Description: 사용자의 실시간 거래내역(Tick) 을 요청 시 서비스에서 WebSocket 연결을 하여 Kafka 의 메시지를 전달한다
   - 동작: Client 가 WebSocket 으로 Ticker·Tick 주기를 요청하면 Server 가 해당 Ticker 의 Kafka 토픽을 구독해 설정 주기로 호가를 전송하고, 전송 중 Ticker/주기 변경 요청을 받으면 기존 구독을 해제하고 신규 구독으로 전환한다
   - 구현/진행: 개발 항목 #1~#6
+  - 요청: 연결 후 `subscribe_timeout_seconds` 안에 `{"ticker": "AAPL", "tick": 5}`, 이후 같은 형식으로 전환 요청
+  - 응답: `{"type": "candle_tick", "ticker", "data": {open, high, low, close, volume} | null, "current_tick", "status": "ok"|"empty"|"stale", "stale", "dropped_events"}`
+  - 종료 코드: 1008(구독 메시지 없음·잘못됨), 1013(느린 클라이언트), 1011(consumer 장애), 1001(서버 종료) — [운영 가이드](docs/operations.md#websocket-apiv1stockreal-time)
 
 ### Anomaly
 
@@ -265,6 +268,33 @@ docker compose up -d
   - Description: 지난 거래내역에 대한 조회 요청 시 RestAPI 로 제공한다
   - 동작: duration·ticker·tradeType·marketCode 조합과 시작/종료 시각 기간 조회, 분/시간/일 집계, pagination/cursor 를 지원하고, count·filters·aggregate metadata 를 포함한 표준 응답과 파라미터·빈 결과·범위 초과 검증 정책을 따른다
   - 구현/진행: 개발 항목 #7~#11
+
+### Health
+
+- `GET http://<HOST>/api/v1/health/live` — 프로세스 생존
+- `GET http://<HOST>/api/v1/health/ready` — DB·Kafka consumer·스트림 상태. 핵심 경로(DB, 체결 consumer)가 실패하면 503
+
+## 운영
+
+설정 override 규칙, 로그 필드와 장애 추적 포인트(`event`), 재시도·연결 종료·backpressure 정책은 [docs/operations.md](docs/operations.md)에 있다.
+
+### 애플리케이션 실행
+
+```bash
+uv sync
+export RTDS__DATABASE__CREDENTIALS__USER=postgres
+export RTDS__DATABASE__CREDENTIALS__PASSWORD=<your-password>
+uv run uvicorn main:stock_streamer --host 0.0.0.0 --port 8000
+```
+
+### 테스트
+
+```bash
+uv run pytest                      # 단위·회귀 테스트(외부 의존 없음)
+RTDS_E2E_BASE_URL=http://127.0.0.1:8000 uv run pytest tests/integration   # 스택·앱 실행 후
+```
+
+CI(`.github/workflows/ci.yml`)는 PR 마다 단위 테스트와, compose 스택(PostgreSQL·Kafka·Debezium·Flink)을 띄워 DB 커밋 → WebSocket 캔들, 히스토리 REST, Flink 이상 탐지 → SSE 까지 확인하는 e2e 테스트를 돌린다.
 
 ## 개발 항목
 
@@ -295,8 +325,8 @@ docker compose up -d
 
 ### 4. 운영 안정성
 
-- [ ] #17 Kafka / PostgreSQL / Flink 설정을 env.toml 로 통합
-- [ ] #18 구조화된 로그와 장애 추적 포인트 추가
-- [ ] #19 연결 종료 / 재시도 / backpressure 정책 정리
-- [ ] #20 통합 / 회귀 테스트 추가
+- [x] #17 Kafka / PostgreSQL / Flink 설정을 env.toml 로 통합
+- [x] #18 구조화된 로그와 장애 추적 포인트 추가
+- [x] #19 연결 종료 / 재시도 / backpressure 정책 정리
+- [x] #20 통합 / 회귀 테스트 추가
 - [ ] #21 성능 요구사항 점검 시나리오 문서화
