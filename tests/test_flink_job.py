@@ -53,8 +53,8 @@ def test_rendered_sql_uses_settings() -> None:
     assert "INTERVAL '30' SECOND PRECEDING" in sql
     assert "INTERVAL '5' SECOND)" in sql
     assert "sample_count >= 7" in sql
-    assert ">= 0.03;" in sql
-    assert ">= 4.0;" in sql
+    assert ">= 0.03\n" in sql
+    assert ">= 4.0\n" in sql
     assert "HAVING COUNT(*) >= 123;" in sql
     # 세 규칙을 sink 하나로 묶는다(Kafka sink 가 여럿이면 transactionalIdPrefix 충돌)
     assert sql.count("INSERT INTO stock_anomalies") == 1
