@@ -105,6 +105,10 @@ SET 'pipeline.name' = {_literal(flink.job_name)};
 SET 'parallelism.default' = '{flink.parallelism}';
 SET 'table.local-time-zone' = 'UTC';
 SET 'execution.runtime-mode' = 'streaming';
+-- 브로커·토픽의 일시 장애에서 job 이 FAILED 로 끝나지 않고 스스로 재시작하게 한다.
+SET 'restart-strategy.type' = 'exponential-delay';
+SET 'restart-strategy.exponential-delay.initial-backoff' = '1 s';
+SET 'restart-strategy.exponential-delay.max-backoff' = '1 min';
 
 CREATE TABLE stock_trades_cdc (
   `op` STRING,
