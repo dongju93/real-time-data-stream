@@ -26,8 +26,9 @@ def test_load_database_settings_reads_env_toml() -> None:
     settings = load_database_settings()
     assert settings.host
     assert settings.max_size >= settings.min_size
-    # 비밀번호는 repr/로그에 노출되지 않는다
-    assert "password='**********'" in repr(settings)
+    # 비밀번호는 SecretStr 이라 repr/로그에 원문이 노출되지 않는다
+    raw_password = settings.password.get_secret_value()
+    assert raw_password not in repr(settings)
 
 
 def test_pool_retries_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
