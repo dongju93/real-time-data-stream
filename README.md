@@ -141,24 +141,31 @@ flowchart TD
 
 ### 사전 준비
 
-`docker/data-pipeline/.env.compose.local` 생성:
+`docker/data-pipeline/.env.compose.example` 을 `.env.compose.local` 로 복사해 값을 채운다.
 
 ```
 POSTGRES_PASSWORD=<your-password>
 POSTGRES_DB=stock
+CDC_USER=debezium
+CDC_PASSWORD=<cdc-password>
 ```
 
-`POSTGRES_USER`를 넣지 않으면 슈퍼유저는 `postgres`다.
+`POSTGRES_USER`를 넣지 않으면 슈퍼유저는 `postgres`다. 자격증명은 이 파일 한 곳에만 둔다.
 
-아래 파일의 사용자명·비밀번호를 위 `POSTGRES_PASSWORD`와 맞춘다.
+| 파일                                     | 값을 읽는 방식                                                                   |
+| ---------------------------------------- | -------------------------------------------------------------------------------- |
+| `postgres/init/02-cdc.sh`                | 컨테이너 환경 변수 `CDC_USER`·`CDC_PASSWORD`로 replication role 생성             |
+| `postgres/pg_hba.conf`                   | replication 접속을 role 이름과 무관하게 `scram-sha-256`(비밀번호)으로 허용       |
+| `debezium/postgres-stock-connector.json` | `${VAR}` 템플릿. `register-connector.sh`가 `.env.compose.local` 값으로 채워 등록 |
 
-| 파일                                     | 넣을 값                                                                                         |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `postgres/init/02-cdc.sql`               | CDC용 replication role (예: `debezium`)                                                         |
-| `postgres/pg_hba.conf`                   | 위 role 이름 (replication 허용 줄)                                                              |
-| `debezium/postgres-stock-connector.json` | `database.*` → CDC role, `transforms.timescaledb.database.*` → `postgres` + `POSTGRES_PASSWORD` |
+`01-ddl.sql`, `02-cdc.sh`는 `postgres_data` volume이 처음 만들어질 때만 실행된다.
 
-`01-ddl.sql`, `02-cdc.sql`은 `postgres_data` volume이 처음 만들어질 때만 실행된다.
+애플리케이션(`env.toml`)의 DB 계정은 환경 변수로 넣는다(파일에 비밀번호를 두지 않기 위해).
+
+```bash
+export RTDS__DATABASE__CREDENTIALS__USER=postgres
+export RTDS__DATABASE__CREDENTIALS__PASSWORD=<your-password>
+```
 
 ### 실행
 
@@ -168,13 +175,13 @@ docker compose up -d
 ./debezium/register-connector.sh
 ```
 
-`register-connector.sh`는 `http://localhost:8083`에 `postgres-stock-connector.json`을 등록한다. Compose에 포함되지 않는다.
+`register-connector.sh`는 `http://localhost:8083`에 `PUT /connectors/stock-trades-connector/config`로 커넥터를 만들거나(없을 때) 설정을 갱신한다(있을 때). 다시 실행해도 안전하다. Compose에 포함되지 않는다.
 
 ### 구성
 
 | 서비스             | 역할                                            | 호스트 포트 |
 | ------------------ | ----------------------------------------------- | ----------- |
-| `postgres-stock`   | TimescaleDB, `01-ddl.sql`·`02-cdc.sql`로 초기화 | 5432        |
+| `postgres-stock`   | TimescaleDB, `01-ddl.sql`·`02-cdc.sh`로 초기화  | 5432        |
 | `broker`           | Kafka (KRaft)                                   | 9094        |
 | `debezium-connect` | PostgreSQL CDC → Kafka                          | 8083        |
 | `kafka-ui`         | Kafka UI                                        | 8080        |
