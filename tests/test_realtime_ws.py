@@ -27,6 +27,20 @@ def _trade(ticker: str, price: str, volume: int) -> CdcTradeEvent:
     )
 
 
+def _close_from_server(app_client: TestClient, ws: object) -> None:
+    """서버 쪽에서 연결을 끝내고 close 를 받은 뒤 컨텍스트를 나온다.
+
+    TestClient 는 클라이언트가 먼저 나가면 아직 도는 앱 태스크를 취소하는데, 그
+    타이밍에 따라 테스트가 CancelledError 로 실패한다. 종료 신호로 서버가 1001 을
+    보내게 해 앱 태스크가 스스로 끝난 다음 나온다.
+    """
+    app_client.portal.call(shutdown_coordinator.trigger)
+    with pytest.raises(WebSocketDisconnect) as exc:
+        while True:
+            ws.receive_json()  # type: ignore[attr-defined]
+    assert exc.value.code == 1001
+
+
 def test_invalid_subscribe_message_closes_1008(app_client: TestClient) -> None:
     with app_client.websocket_connect(WS_PATH) as ws:
         ws.send_text("not json")
@@ -61,6 +75,7 @@ def test_candle_aggregates_routed_trades(app_client: TestClient) -> None:
             ],
         )
         candle = ws.receive_json()
+        _close_from_server(app_client, ws)
 
     assert candle["type"] == "candle_tick"
     assert candle["ticker"] == "AAPL"
@@ -82,6 +97,7 @@ def test_empty_window_reports_stale_when_consumer_not_running(
     with app_client.websocket_connect(WS_PATH) as ws:
         ws.send_json({"ticker": "AAPL", "tick": 1})
         candle = ws.receive_json()
+        _close_from_server(app_client, ws)
     assert candle["data"] is None
     assert candle["status"] == "stale"
 
