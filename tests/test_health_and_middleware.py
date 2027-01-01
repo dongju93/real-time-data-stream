@@ -36,3 +36,22 @@ def test_unknown_route_uses_error_envelope(app_client: TestClient) -> None:
     response = app_client.get("/api/v1/nope")
     assert response.status_code == 404
     assert response.json()["code"] == "http_error"
+
+
+def test_unhandled_error_keeps_request_id(app_client: TestClient) -> None:
+    async def boom() -> None:
+        raise RuntimeError("database exploded")
+
+    app_client.app.add_api_route("/api/v1/_boom", boom)  # type: ignore[attr-defined]
+    try:
+        response = app_client.get("/api/v1/_boom", headers={"X-Request-ID": "trace-9"})
+    finally:
+        app_client.app.router.routes.pop()  # type: ignore[attr-defined]
+
+    assert response.status_code == 500
+    assert response.headers["x-request-id"] == "trace-9"
+    assert response.json() == {
+        "code": "internal_server_error",
+        "message": "Failed to process request",
+        "details": [],
+    }
