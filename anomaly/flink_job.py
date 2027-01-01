@@ -52,10 +52,20 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _text(value: str) -> str:
+    """문자열 상수를 STRING 으로 고정한다.
+
+    Flink 는 길이가 다른 문자열 상수를 CASE·UNION 에서 CHAR(n) 로 통일하며 짧은
+    값 뒤에 공백을 채운다('LOW' → 'LOW   '). STRING 으로 캐스팅해 이를 막는다.
+    """
+    return f"CAST({_literal(value)} AS STRING)"
+
+
 def _severity(ratio_expression: str) -> str:
     return (
-        f"CASE WHEN {ratio_expression} >= 3 THEN 'HIGH' "
-        f"WHEN {ratio_expression} >= 2 THEN 'MEDIUM' ELSE 'LOW' END"
+        f"CASE WHEN {ratio_expression} >= 3 THEN {_text('HIGH')} "
+        f"WHEN {ratio_expression} >= 2 THEN {_text('MEDIUM')} "
+        f"ELSE {_text('LOW')} END"
     )
 
 
@@ -77,9 +87,11 @@ def render_anomaly_job_sql(
         "`op` IN ('c', 'r') AND ticker IS NOT NULL "
         "AND volume > 0 AND price_value > 0"
     )
-    # 같은 OVER 집계를 두 INSERT 가 쓴다. TEMPORARY VIEW 로 묶으면 Flink 2.0
-    # sql-client 의 STATEMENT SET 계획 단계에서 "belongs to a different planner"
-    # 오류가 나서, 계산 컬럼 + 인라인 서브쿼리로 푼다.
+    # 세 규칙을 UNION ALL 로 묶어 INSERT 하나(= Kafka sink 하나)로 쓴다.
+    # - 규칙마다 INSERT 를 두면 Kafka connector 4.0 이 같은 테이블의 sink 여러 개에
+    #   "duplicate transactionalIdPrefix" 오류를 낸다.
+    # - TEMPORARY VIEW 를 쓰면 Flink 2.0 sql-client 계획 단계에서 "belongs to a
+    #   different planner" 오류가 나서, 계산 컬럼 + 인라인 서브쿼리로 푼다.
     trade_stats = f"""(
   SELECT
     ticker,
@@ -165,14 +177,11 @@ CREATE TABLE stock_anomalies (
   'sink.delivery-guarantee' = 'at-least-once'
 );
 
-EXECUTE STATEMENT SET
-BEGIN
-
 INSERT INTO stock_anomalies
 SELECT
   1,
   UUID(),
-  'PRICE_SPIKE',
+  {_text('PRICE_SPIKE')},
   {_severity(f"({price_deviation}) / {price_threshold}")},
   ticker,
   market_code,
@@ -188,13 +197,14 @@ SELECT
 FROM {trade_stats}
 WHERE sample_count >= {min_samples}
   AND avg_price > 0
-  AND {price_deviation} >= {price_threshold};
+  AND {price_deviation} >= {price_threshold}
 
-INSERT INTO stock_anomalies
+UNION ALL
+
 SELECT
   1,
   UUID(),
-  'VOLUME_SPIKE',
+  {_text('VOLUME_SPIKE')},
   {_severity(f"({volume_deviation}) / {volume_threshold}")},
   ticker,
   market_code,
@@ -210,13 +220,14 @@ SELECT
 FROM {trade_stats}
 WHERE sample_count >= {min_samples}
   AND avg_volume > 0
-  AND {volume_deviation} >= {volume_threshold};
+  AND {volume_deviation} >= {volume_threshold}
 
-INSERT INTO stock_anomalies
+UNION ALL
+
 SELECT
   1,
   UUID(),
-  'TRADE_BURST',
+  {_text('TRADE_BURST')},
   {_severity(f"CAST(COUNT(*) AS DOUBLE) / {burst_threshold}")},
   ticker,
   MAX(market_code),
@@ -235,8 +246,6 @@ FROM TABLE(
 WHERE {valid_trade}
 GROUP BY ticker, window_start, window_end
 HAVING COUNT(*) >= {burst_threshold};
-
-END;
 """
 
 

@@ -28,7 +28,14 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 import orjson
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+)
 
 type AnomalyType = Literal["PRICE_SPIKE", "VOLUME_SPIKE", "TRADE_BURST"]
 type Severity = Literal["LOW", "MEDIUM", "HIGH"]
@@ -36,6 +43,11 @@ type Severity = Literal["LOW", "MEDIUM", "HIGH"]
 ANOMALY_TYPES: tuple[AnomalyType, ...] = ("PRICE_SPIKE", "VOLUME_SPIKE", "TRADE_BURST")
 SEVERITY_RANK: dict[Severity, int] = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 ANOMALY_SCHEMA_VERSION = 1
+
+
+def _strip(value: object) -> object:
+    # Flink CHAR 값이 공백으로 채워져 와도 계약 값과 비교되게 한다(방어적 처리).
+    return value.strip() if isinstance(value, str) else value
 
 
 class AnomalyParseError(ValueError):
@@ -52,8 +64,8 @@ class AnomalyEvent(BaseModel):
     anomaly_id: Annotated[
         str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
     ]
-    anomaly_type: AnomalyType
-    severity: Severity
+    anomaly_type: Annotated[AnomalyType, BeforeValidator(_strip)]
+    severity: Annotated[Severity, BeforeValidator(_strip)]
     ticker: Annotated[str, Field(min_length=1, max_length=10)]
     market_code: Annotated[str | None, Field(max_length=10)] = None
     trade_id: Annotated[str | None, Field(max_length=64)] = None
